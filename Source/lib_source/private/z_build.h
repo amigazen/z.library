@@ -10,7 +10,7 @@
 #define Z_PRIVATE_Z_BUILD_H
 
 #define Z_LIB_VERSION   2
-#define Z_LIB_REVISION  2
-#define Z_BUILD_ID      20260623L
+#define Z_LIB_REVISION  3
+#define Z_BUILD_ID      20261225L
 
 #endif /* Z_PRIVATE_Z_BUILD_H */

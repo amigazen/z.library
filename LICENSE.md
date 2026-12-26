@@ -22,7 +22,7 @@ That includes:
 
 ## Copyright holders
 
-- **zlib core:** Copyright (C) 1995–2017 Jean-loup Gailly and Mark Adler
+- **zlib core:** Copyright (C) 1995–2026 Jean-loup Gailly and Mark Adler
 - **amigazen project additions:** Copyright (c) 2026 amigazen project
 
 amigazen project additions are offered under the same zlib License as the upstream

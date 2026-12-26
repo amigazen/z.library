@@ -48,7 +48,7 @@ z.library/CRC32CombineOp
 
    PURPOSE
 
-   z.library is an AmigaOS shared library wrapping zlib 1.2.x.  Applications
+   z.library is an AmigaOS shared library wrapping zlib 1.4.  Applications
    use PascalCase LVO names (DeflateInit, Inflate, Compress, …) via
    <proto/z.h>; internal zlib structures are accessed through the public
    z_stream type in <libraries/z.h>.

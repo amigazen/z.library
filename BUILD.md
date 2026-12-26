@@ -27,9 +27,12 @@ internal `Source/lib_source/zlib/zlib.h` from application code unless you link
 
 ## zlib source tree
 
-Core imported from `github/AWeb3/Source/zlib` (1.2.11). Supplemental objects
-for the full LVO set (`compress.c`, `uncompr.c`, `infback.c`, `crc32.c` with
-`crc32_combine_gen` / `crc32_combine_op`) come from zlib 1.2.13.
+The files are those of the zlib 1.4 release, except for two changes that have to
+be made again after an update:
+
+- `zutil.h`: no search for a 64-bit type with SAS/C (`!defined(__SASC)`). It has
+  none, and its preprocessor stops at 64-bit numbers.
+- `zconf.h`: the `SEEK_` values of vbcc.
 
 Internal zlib compiles with `DEF=AMIGA`. The shared library routes allocator
 calls through `malloc.c` (Exec pooled memory freed on expunge).
@@ -57,5 +60,5 @@ into amihttp.
 
 ## Version
 
-Library identity: version 2, revision 2 (`private/z_build.h`). Reported zlib
-release string comes from internal `zlibVersion()` (currently 1.2.11).
+Library identity: version 2, revision 3 (`private/z_build.h`). Reported zlib
+release string comes from internal `zlibVersion()` (currently 1.4).

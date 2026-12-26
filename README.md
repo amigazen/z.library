@@ -52,7 +52,7 @@ Internal zlib state uses a custom pooled Exec allocator (`malloc.c`); leave `z_s
 | Raw deflate | ✅ Full | Negative `windowBits` (e.g. HTTP deflate) |
 | Preset dictionary | ✅ Full | `DeflateSetDictionary` / `InflateSetDictionary` |
 | Backwards inflate | ✅ Full | `InflateBackInit` / `InflateBack` / `InflateBackEnd` |
-| zlib-ng / minizip | ❌ | Classic zlib 1.2.x only |
+| zlib-ng / minizip | ❌ | Classic zlib only |
 
 ### API coverage
 
@@ -63,7 +63,7 @@ Internal zlib state uses a custom pooled Exec allocator (`malloc.c`); leave `z_s
 | Checksums | ✅ Full | `Adler32`, `CRC32`, combine helpers |
 | gzip header fields | ✅ Full | `DeflateSetHeader`, `InflateGetHeader` |
 | Error strings | ✅ Full | `ZError()` |
-| Version query | ✅ Full | `ZlibVersion()` → internal 1.2.11 string |
+| Version query | ✅ Full | `ZlibVersion()` → internal 1.4 string |
 
 ### Memory and concurrency
 

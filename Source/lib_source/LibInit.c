@@ -23,7 +23,7 @@
 #include "zlib.h"
 
 #define ZLIBNAME "z"
-#define ZLIBVER  " 2.2 (23.6.2026)"
+#define ZLIBVER  " 2.3 (25.12.2026)"
 
 const char Z_LibName[] = ZLIBNAME ".library";
 const char Z_LibID[]   = ZLIBNAME ZLIBVER;
