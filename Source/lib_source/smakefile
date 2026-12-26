@@ -5,6 +5,10 @@
 #   smake          -> z.library (shared, full zlib + LVO functable)
 #   smake static   -> zlib.lib  (static core deflate/inflate only, Z_SOLO)
 #   smake stubs    -> zlibstubs.lib (autoinit_z_base.o + z_stubs.o -> LVOs)
+#   smake install  -> builds all three and copies them to SDK/Libs and SDK/lib
+#   smake headers  -> copies the headers to SDK/Include_H
+#
+# Nothing is copied outside the project.
 #
 # Note: SAS/C names object files with OBJNAME= (not slink's TO).
 
@@ -128,12 +132,10 @@ static/z_stubs.o: static/z_stubs.c static/z_stub_open.h zlib/zlib.h
 release:
 	Copy $(TARGET) //SYS/Libs/$(TARGET)
 
-install:
-	Copy $(TARGET) LIBS:$(TARGET)
-	avail flush
-
-installstatic:
-	Copy $(STATIC) LIBS:$(STATIC)
+install: $(TARGET) $(STATIC) $(STUBS)
+	Copy $(TARGET) //SDK/Libs/$(TARGET)
+	Copy $(STATIC) //SDK/lib/$(STATIC)
+	Copy $(STUBS) //SDK/lib/$(STUBS)
 
 headers:
 	Copy clone /include/libraries/z.h //SDK/Include_h/libraries/z.h

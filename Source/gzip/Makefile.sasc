@@ -8,8 +8,7 @@
 #   Build z.library first in Source/lib_source:
 #     smake static   -> zlib.lib
 #     smake stubs    -> zlibstubs.lib
-#   Optional: smake installstatic (LIBS:zlib.lib) and install z.library
-#   for runtime. gzip_lvoZ needs z.library v2 on LIBS: at run time.
+#   gzip_lvoZ needs z.library v2 on LIBS: at run time.
 #
 # Note: SAS/C names object files with OBJNAME= (not slink's TO).
 

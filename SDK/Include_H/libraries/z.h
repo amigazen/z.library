@@ -47,8 +47,16 @@ extern "C" {
   even in case of corrupted input.
 */
 
-typedef APTR (*alloc_func) (APTR opaque, ULONG items, ULONG size);
-typedef void (*free_func)  (APTR opaque, APTR address);
+/* z.library calls these with parameters on the stack, whatever PARAMETERS=
+   says; define yours with Z_CALLBACK too */
+#ifdef __SASC
+#define Z_CALLBACK __stdargs
+#else
+#define Z_CALLBACK
+#endif
+
+typedef APTR (Z_CALLBACK *alloc_func) (APTR opaque, ULONG items, ULONG size);
+typedef void (Z_CALLBACK *free_func)  (APTR opaque, APTR address);
 /* SAS/C: zalloc/zfree must be __saveds when z.library uses the small-data model. */
 
 struct internal_state;
@@ -180,8 +188,8 @@ typedef gz_header *gz_headerp;
 
 /* Typedefs for the interface */
 
-typedef ULONG (*in_func) (APTR, UBYTE **);
-typedef LONG (*out_func) (APTR, UBYTE *, ULONG);
+typedef ULONG (Z_CALLBACK *in_func) (APTR, UBYTE **);
+typedef LONG (Z_CALLBACK *out_func) (APTR, UBYTE *, ULONG);
 
 #ifdef __cplusplus
 }

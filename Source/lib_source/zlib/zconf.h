@@ -389,7 +389,11 @@
 #  define ZEXTERN extern
 #endif
 #ifndef ZEXPORT
-#  define ZEXPORT
+#  ifdef __SASC     /* stack parameters, whatever PARAMETERS= says */
+#    define ZEXPORT __stdargs
+#  else
+#    define ZEXPORT
+#  endif
 #endif
 #ifndef ZEXPORTVA
 #  define ZEXPORTVA

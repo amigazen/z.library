@@ -2,24 +2,36 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright 2026 amigazen project
  *
- * ZTest.c - Standalone z.library smoke / regression harness.
+ * ZTest.c - Standalone zlib smoke / regression harness, built twice:
  *
- * Run after "smake install" and "smake headers" in Source/lib_source.
+ *   ZTest        calls z.library
+ *   ZTestStatic  (ZTEST_STATIC) is linked with zlib.lib, through zt_static.c.
+ *                zlib.lib has no inflateBack(), so that is not tested; it
+ *                needs a zalloc, so its callbacks are tested all through.
+ *
+ * Build after "smake headers" in Source/lib_source.  ZTest tests the
+ * z.library in LIBS:, so copy the one to test there first.
  * Exercises every public z.library LVO from SDK/SFD/z_lib.sfd.
- * Uses library-default zalloc (NULL); app-supplied allocators are not tested
- * here because SAS/C small-data callbacks across the library boundary are
- * unsupported in production (see amihttp ht_zlib.c).
+ * Callbacks take their parameters on the stack and need __saveds to use
+ * small data: InflateBack() is tested that way.  ZTest leaves zalloc NULL.
  *
  *   ZTest -bench-only
- *       Benchmark compress/uncompress, stream deflate/inflate, and checksums.
- *       Uses lowlevel.library/ElapsedTime() (V40).  Library build profile is
- *       printed from z.library IdString when available.
+ *       Time Compress2, Uncompress, Inflate and the checksums on 4K and 64K
+ *       of text, code, repeated and random data (lowlevel.library V40).
+ *       Every result is checked.  Times are microseconds a call; short calls
+ *       are repeated until a sample lasts 0.2 seconds.  "build" tells builds
+ *       of z.library apart (it is the CRC of the file in LIBS:).  "out" is
+ *       the size and CRC of the compressed data: it must not.
  *
  *   ZTest -bench-only 10
- *       Ten iterations per benchmark (default 3).
+ *       Up to ten samples of each (default 3), or 2 seconds of them.
+ *       "3x16" is three samples of 16 calls.
+ *
+ *   ZTest -bench-only -file NAME
+ *       The same on a file of your own.
  *
  *   ZTest -bench 5
- *       Run full API tests, then benchmarks with five iterations each.
+ *       Run full API tests, then benchmarks with five samples each.
  *
  *   ZTest -stress-only
  *       Deterministic roundtrip matrix, chunked stream I/O, negative cases,
@@ -38,6 +50,7 @@
 #include <exec/types.h>
 #include <exec/libraries.h>
 #include <exec/memory.h>
+#include <exec/execbase.h>
 #include <devices/timer.h>
 #include <dos/dos.h>
 #include <stdarg.h>
@@ -50,9 +63,20 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/lowlevel.h>
+#ifdef ZTEST_STATIC
+#include <clib/z_protos.h>      /* plain functions, in zt_static.c */
+#else
 #include <proto/z.h>
+#endif
 
+#ifndef ZTEST_STATIC
 extern struct Library *ZBase;
+#endif
+extern struct ExecBase *SysBase;
+
+#ifndef ZTEST_STATIC
+static BOOL zt_library_in_use;
+#endif
 
 #define ZT_GZIP_WINDOW  (15L + 16L)
 #define ZT_RAW_WINDOW   (-15L)
@@ -93,14 +117,18 @@ static ULONG zt_stress_seed;
 static ULONG zt_stress_pass;
 static ULONG zt_stress_fail;
 static ULONG zt_rng;
+static char *zt_bench_file;
 
 #define ZT_BENCH_4K   (4UL * 1024UL)
 #define ZT_BENCH_64K  (64UL * 1024UL)
 #define ZT_STRESS_SOAK_ITERS  1000UL
+#define ZT_STRESS_SOAK_SIZE   1024UL
 #define ZT_STRESS_IN_CHUNK    137UL
+#define ZT_STRESS_OUT_CHUNK   211UL
+#define ZT_SEED               20261226UL  /* the data zt_kinds[] describes */
 #define ZT_STRESS_ZLIB_WINDOW 15L
 
-/* lowlevel.library/ElapsedTime (V40) — see NDK Autodocs/lowlevel.doc */
+/* lowlevel.library/ElapsedTime (V40) - see NDK Autodocs/lowlevel.doc */
 static struct EClockVal zt_et_ctx;
 
 static VOID zt_stream_clear(z_stream *strm);
@@ -130,23 +158,234 @@ zt_rng_seed(ULONG seed)
     zt_rng = seed;
 }
 
+/*
+ * Test data.  Every byte comes from zt_rng, so any compiler makes the same
+ * data; zt_kinds[] holds checksums of the first 64K, worked out elsewhere.
+ */
+#define ZT_TEXT    0UL  /* English-like words: compresses about 3:1 */
+#define ZT_CODE    1UL  /* 68k-like opcodes and operands: about 2:1 */
+#define ZT_REPEAT  2UL  /* one sentence over and over: all long matches */
+#define ZT_RANDOM  3UL  /* noise: does not compress */
+#define ZT_KINDS   4UL
+
+struct zt_kind {
+    char *name;
+    ULONG crc;
+    ULONG adler;
+};
+
+static const struct zt_kind zt_kinds[ZT_KINDS] = {
+    { "text",   0x7fc8fc61UL, 0xb8785703UL },
+    { "code",   0xf315d47cUL, 0x26f2adf4UL },
+    { "repeat", 0x7adb2e70UL, 0x067816c4UL },
+    { "random", 0x652534ecUL, 0xfaf1897fUL }
+};
+
+static const char zt_words[] =
+    "the of and to in a is that it was for on are as with his they at be this "
+    "from have or by one had not but what all were when we there can an your "
+    "which their said if do will each about how up out them then she many some "
+    "so these would other into has more her two like him see time could no make "
+    "than first been its who now people my made over did down only way find use "
+    "may water long little very after words called just where most know get "
+    "through back much before go good new write our used me man too any day "
+    "same right look think also around another came come work three word must "
+    "because does part even place well such here take why things help put years "
+    "different away again off went old number great tell men say small every "
+    "found still between name should home big give air line set own under read "
+    "last never us left end along while might next sound below saw something "
+    "thought both few those always looked show large often together asked house "
+    "library memory screen window message signal device process allocate";
+
 static UBYTE
-zt_rng_byte(VOID)
+zt_rng_next(VOID)
 {
     zt_rng = (zt_rng * 1103515245UL) + 12345UL;
-    return (UBYTE)((zt_rng >> 16) & 0xFF);
+    return (UBYTE)((zt_rng >> 16) & 0xFFUL);
 }
 
 static VOID
-zt_rng_fill(APTR buf, ULONG len)
+zt_fill_text(UBYTE *p, ULONG len)
 {
-    UBYTE *p;
+    static UWORD start[400];
+    ULONG count;
+    ULONG n;
+    ULONG i;
+    ULONG a;
+    ULONG b;
+    ULONG col;
+    BOOL cap;
+    const char *w;
+    UBYTE c;
+
+    count = 0UL;
+    start[count++] = 0;
+    for (i = 0; zt_words[i] != '\0'; i++) {
+        if (zt_words[i] == ' ' && count < 400UL) {
+            start[count++] = (UWORD)(i + 1UL);
+        }
+    }
+    n = 0UL;
+    col = 0UL;
+    cap = TRUE;
+    while (n < len) {
+        /* the lower of two picks: common words come up more often */
+        a = ((ULONG)zt_rng_next() * count) >> 8;
+        b = ((ULONG)zt_rng_next() * count) >> 8;
+        if (b < a) {
+            a = b;
+        }
+        w = zt_words + start[a];
+        while (*w != ' ' && *w != '\0' && n < len) {
+            c = (UBYTE)*w++;
+            if (cap) {
+                c = (UBYTE)(c - 32);
+                cap = FALSE;
+            }
+            p[n++] = c;
+            col++;
+        }
+        a = (ULONG)zt_rng_next();
+        if (a < 20UL && n < len) {
+            p[n++] = (UBYTE)'.';
+            cap = TRUE;
+        } else if (a < 40UL && n < len) {
+            p[n++] = (UBYTE)',';
+        }
+        if (n < len) {
+            if (col > 65UL) {
+                p[n++] = (UBYTE)'\n';
+                col = 0UL;
+            } else {
+                p[n++] = (UBYTE)' ';
+                col++;
+            }
+        }
+    }
+}
+
+static VOID
+zt_fill_code(UBYTE *p, ULONG len)
+{
+    static const UWORD ops[32] = {
+        0x2000, 0x202F, 0x2F00, 0x4E75, 0x7000, 0x6700, 0x6600, 0x2228,
+        0x2040, 0x4EAE, 0x2C6C, 0x5880, 0x4A80, 0x226F, 0x1010, 0x6000,
+        0xD081, 0xB081, 0x48E7, 0x4CDF, 0x4FEF, 0xE588, 0x3028, 0x0C80,
+        0x43E8, 0x2540, 0x4280, 0x5387, 0x1218, 0x8081, 0xC0BC, 0x6100
+    };
+    ULONG n;
+    ULONG a;
+    ULONG b;
+    UBYTE w[4];
+    ULONG k;
+
+    n = 0UL;
+    while (n < len) {
+        a = (ULONG)zt_rng_next() >> 3;
+        b = (ULONG)zt_rng_next() >> 3;
+        if (b < a) {
+            a = b;
+        }
+        w[0] = (UBYTE)(ops[a] >> 8);
+        w[1] = (UBYTE)(ops[a] & 0xFF);
+        b = (ULONG)zt_rng_next();
+        if (b < 48UL) {
+            w[0] = (UBYTE)(w[0] ^ ((b & 7UL) << 1));    /* another register */
+        }
+        k = 2UL;
+        if (a & 1UL) {
+            b = (ULONG)zt_rng_next();
+            w[2] = (UBYTE)(b < 40UL ? 0xFF : 0x00);
+            w[3] = (UBYTE)((b < 200UL ? (b & 0x3CUL) : b) & 0xFEUL);
+            k = 4UL;
+        }
+        for (b = 0UL; b < k && n < len; b++) {
+            p[n++] = w[b];
+        }
+    }
+}
+
+/* fill p with data of one kind, the same for the same seed */
+static VOID
+zt_fill(UBYTE *p, ULONG len, ULONG kind, ULONG seed)
+{
+    static const char pattern[] =
+        "Hello, Amiga! The quick brown fox jumps over the lazy dog. ";
     ULONG i;
 
-    p = (UBYTE *)buf;
-    for (i = 0; i < len; i++) {
-        p[i] = zt_rng_byte();
+    zt_rng_seed(seed);
+    switch (kind) {
+    case ZT_TEXT:
+        zt_fill_text(p, len);
+        break;
+    case ZT_CODE:
+        zt_fill_code(p, len);
+        break;
+    case ZT_REPEAT:
+        for (i = 0; i < len; i++) {
+            p[i] = (UBYTE)pattern[i % (sizeof(pattern) - 1)];
+        }
+        break;
+    default:
+        for (i = 0; i < len; i++) {
+            p[i] = zt_rng_next();
+        }
+        break;
     }
+}
+
+/*
+ * Checksums made here, straight from their definitions, so the library's
+ * are not checked against themselves.
+ */
+static ULONG zt_ref_table[256];
+
+static ULONG
+zt_ref_crc32(CONST_APTR buf, ULONG len)
+{
+    const UBYTE *p;
+    ULONG c;
+    ULONG i;
+    ULONG k;
+
+    if (zt_ref_table[1] == 0UL) {
+        for (i = 0; i < 256UL; i++) {
+            c = i;
+            for (k = 0; k < 8UL; k++) {
+                c = (c & 1UL) ? ((c >> 1) ^ 0xEDB88320UL) : (c >> 1);
+            }
+            zt_ref_table[i] = c;
+        }
+    }
+    p = (const UBYTE *)buf;
+    c = 0xFFFFFFFFUL;
+    while (len-- > 0UL) {
+        c = zt_ref_table[(c ^ (ULONG)*p++) & 0xFFUL] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFFUL;
+}
+
+static ULONG
+zt_ref_adler32(CONST_APTR buf, ULONG len)
+{
+    const UBYTE *p;
+    ULONG a;
+    ULONG b;
+
+    p = (const UBYTE *)buf;
+    a = 1UL;
+    b = 0UL;
+    while (len-- > 0UL) {
+        a += (ULONG)*p++;
+        if (a >= 65521UL) {
+            a -= 65521UL;
+        }
+        b += a;
+        if (b >= 65521UL) {
+            b -= 65521UL;
+        }
+    }
+    return (b << 16) | a;
 }
 
 static ULONG
@@ -229,53 +468,45 @@ zt_stress_inflate_all(CONST_APTR comp, ULONG comp_len, LONG windowBits,
 {
     z_stream strm;
     ULONG in_off;
-    ULONG in_chunk;
+    ULONG out_off;
     ULONG take;
-    ULONG produced;
+    ULONG give;
     LONG rc;
-    LONG flush;
 
-    in_chunk = chunked ? ZT_STRESS_IN_CHUNK : comp_len;
-    in_off = 0;
+    /* Chunked: input in small slices and output in others, so that the
+       library has to keep its own window. */
     *out_len = 0;
-
     zt_stream_clear(&strm);
     rc = InflateInit2(&strm, windowBits);
     if (rc != Z_OK) {
         return FALSE;
     }
-
-    strm.next_out = out;
-    strm.avail_out = out_cap;
-    flush = Z_NO_FLUSH;
-
+    in_off = 0UL;
+    out_off = 0UL;
     for (;;) {
-        if (strm.avail_in == 0 && in_off < comp_len) {
-            take = comp_len - in_off;
-            if (take > in_chunk) {
-                take = in_chunk;
-            }
-            strm.next_in = ((UBYTE *)comp) + in_off;
-            strm.avail_in = take;
-            in_off += take;
+        take = comp_len - in_off;
+        if (chunked && take > ZT_STRESS_IN_CHUNK) {
+            take = ZT_STRESS_IN_CHUNK;
         }
-        if (in_off >= comp_len && strm.avail_in == 0) {
-            flush = Z_FINISH;
+        give = out_cap - out_off;
+        if (chunked && give > ZT_STRESS_OUT_CHUNK) {
+            give = ZT_STRESS_OUT_CHUNK;
         }
-
-        rc = Inflate(&strm, flush);
-        produced = out_cap - strm.avail_out;
-
+        strm.next_in = ((UBYTE *)comp) + in_off;
+        strm.avail_in = take;
+        strm.next_out = out + out_off;
+        strm.avail_out = give;
+        rc = Inflate(&strm, Z_NO_FLUSH);
+        take -= strm.avail_in;
+        give -= strm.avail_out;
+        in_off += take;
+        out_off += give;
         if (rc == Z_STREAM_END) {
-            *out_len = produced;
+            *out_len = out_off;
             InflateEnd(&strm);
-            return TRUE;
+            return (BOOL)(in_off == comp_len);
         }
-        if (rc != Z_OK) {
-            InflateEnd(&strm);
-            return FALSE;
-        }
-        if (flush == Z_FINISH && produced == out_cap) {
+        if (rc != Z_OK || (take == 0UL && give == 0UL)) {
             InflateEnd(&strm);
             return FALSE;
         }
@@ -284,7 +515,7 @@ zt_stress_inflate_all(CONST_APTR comp, ULONG comp_len, LONG windowBits,
 
 static BOOL
 zt_stress_roundtrip_one(CONST_APTR plain, ULONG plain_len, LONG level,
-    LONG windowBits, BOOL chunked, STRPTR label)
+    LONG windowBits, BOOL chunked, BOOL shrinks, STRPTR label)
 {
     UBYTE *comp;
     UBYTE *out;
@@ -299,19 +530,29 @@ zt_stress_roundtrip_one(CONST_APTR plain, ULONG plain_len, LONG level,
     comp = (UBYTE *)AllocMem(comp_cap, MEMF_ANY);
     out = (UBYTE *)AllocMem(plain_len > 0UL ? plain_len : 1UL, MEMF_ANY);
     if (comp == NULL || out == NULL) {
-        FreeMem(comp, comp_cap);
-        FreeMem(out, plain_len > 0UL ? plain_len : 1UL);
+        if (comp != NULL) {
+            FreeMem(comp, comp_cap);
+        }
+        if (out != NULL) {
+            FreeMem(out, plain_len > 0UL ? plain_len : 1UL);
+        }
         zt_stress_note(label, FALSE, (STRPTR)"no mem");
         return FALSE;
     }
 
-    adler_plain = Adler32(Adler32(0, NULL, 0), plain, plain_len);
+    adler_plain = zt_ref_adler32(plain, plain_len);
     ok = zt_stress_deflate_all(plain, plain_len, level, windowBits,
         comp, comp_cap, &comp_len, chunked);
     if (!ok) {
         FreeMem(comp, comp_cap);
         FreeMem(out, plain_len > 0UL ? plain_len : 1UL);
         zt_stress_note(label, FALSE, (STRPTR)"deflate");
+        return FALSE;
+    }
+    if (shrinks && comp_len > (plain_len * 3UL) / 4UL) {
+        FreeMem(comp, comp_cap);
+        FreeMem(out, plain_len);
+        zt_stress_note(label, FALSE, (STRPTR)"hardly compressed");
         return FALSE;
     }
 
@@ -365,11 +606,10 @@ zt_stress_roundtrip_matrix(VOID)
     ULONG li;
     ULONG wi;
     ULONG ci;
+    ULONG k;
     char label[96];
 
     for (pass_idx = 0; pass_idx < zt_stress_mult; pass_idx++) {
-        zt_rng_seed(zt_stress_seed + pass_idx);
-
         for (si = 0; si < (ULONG)(sizeof(sizes) / sizeof(sizes[0])); si++) {
             plain = (UBYTE *)AllocMem(sizes[si] > 0UL ? sizes[si] : 1UL, MEMF_ANY);
             if (plain == NULL) {
@@ -378,20 +618,23 @@ zt_stress_roundtrip_matrix(VOID)
                 zt_stress_note((STRPTR)label, FALSE, (STRPTR)"no plain mem");
                 continue;
             }
-            if (sizes[si] > 0UL) {
-                zt_rng_fill(plain, sizes[si]);
-            }
 
             for (wi = 0; wi < (ULONG)(sizeof(windows) / sizeof(windows[0])); wi++) {
                 for (li = 0; li < (ULONG)(sizeof(levels) / sizeof(levels[0])); li++) {
                     for (ci = 0; ci < 2UL; ci++) {
+                        /* each level gets each kind of data in turn */
+                        k = (si + wi + li + (ci * 2UL) + pass_idx) % ZT_KINDS;
+                        zt_fill(plain, sizes[si], k,
+                            zt_stress_seed + pass_idx);
                         sprintf(label,
-                            "roundtrip pass=%lu size=%lu wrap=%s lvl=%ld %s",
+                            "roundtrip pass=%lu size=%lu wrap=%s lvl=%ld %s %s",
                             (unsigned long)pass_idx, (unsigned long)sizes[si],
                             (char *)wrap_names[wi], (long)levels[li],
-                            ci ? "chunked" : "whole");
+                            ci ? "chunked" : "whole", zt_kinds[k].name);
                         (void)zt_stress_roundtrip_one(plain, sizes[si], levels[li],
-                            windows[wi], (BOOL)(ci != 0UL), (STRPTR)label);
+                            windows[wi], (BOOL)(ci != 0UL),
+                            (BOOL)(k != ZT_RANDOM && levels[li] > 0L
+                                && sizes[si] >= 4095UL), (STRPTR)label);
                     }
                 }
             }
@@ -552,21 +795,26 @@ zt_stress_soak(VOID)
     LONG rc;
     char detail[64];
 
-    plain_len = ZT_BENCH_64K;
+    plain_len = ZT_STRESS_SOAK_SIZE;
     comp_cap = CompressBound(plain_len);
     plain = (UBYTE *)AllocMem(plain_len, MEMF_ANY);
     comp = (UBYTE *)AllocMem(comp_cap, MEMF_ANY);
     out = (UBYTE *)AllocMem(plain_len, MEMF_ANY);
     if (plain == NULL || comp == NULL || out == NULL) {
-        FreeMem(plain, plain_len);
-        FreeMem(comp, comp_cap);
-        FreeMem(out, plain_len);
+        if (plain != NULL) {
+            FreeMem(plain, plain_len);
+        }
+        if (comp != NULL) {
+            FreeMem(comp, comp_cap);
+        }
+        if (out != NULL) {
+            FreeMem(out, plain_len);
+        }
         zt_stress_note((STRPTR)"soak/setup", FALSE, (STRPTR)"no mem");
         return;
     }
 
-    zt_rng_seed(zt_stress_seed + 999UL);
-    zt_rng_fill(plain, plain_len);
+    zt_fill(plain, plain_len, ZT_TEXT, zt_stress_seed + 999UL);
 
     mem_before = AvailMem(MEMF_ANY);
     for (i = 0; i < ZT_STRESS_SOAK_ITERS; i++) {
@@ -621,10 +869,12 @@ zt_run_stress(VOID)
     zt_stress_pass = 0;
     zt_stress_fail = 0;
 
-    Printf("ZStress: z.library stress harness\n");
+    Printf("ZStress: stress harness\n");
+#ifndef ZTEST_STATIC
     if (ZBase != NULL && ZBase->lib_IdString != NULL) {
         Printf("ZStress: library=%s\n", ZBase->lib_IdString);
     }
+#endif
     Printf("ZStress: seed=%lu passes=%lu\n",
         (unsigned long)zt_stress_seed, (unsigned long)zt_stress_mult);
     Flush(Output());
@@ -669,12 +919,49 @@ zt_note_zerr(STRPTR name, LONG rc)
     zt_note(name, FALSE, (STRPTR)buf);
 }
 
+#ifdef ZTEST_STATIC
+/* what every stream is given as opaque, and must hand back */
+static ULONG zt_opaque;
+
+static APTR __SAVE_DS__ __STDARGS__
+zt_zalloc(APTR opaque, ULONG items, ULONG size)
+{
+    if (opaque != (APTR)&zt_opaque || size == 0UL
+        || items > 0x7FFFFFFFUL / size) {
+        return NULL;
+    }
+    return (APTR)AllocVec(items * size, MEMF_ANY);
+}
+
+static VOID __SAVE_DS__ __STDARGS__
+zt_zfree(APTR opaque, APTR address)
+{
+    if (opaque == (APTR)&zt_opaque) {
+        FreeVec(address);       /* else it shows as a leak */
+    }
+}
+#endif
+
 static VOID
 zt_stream_clear(z_stream *strm)
 {
     memset(strm, 0, sizeof(*strm));
-    /* zalloc/zfree left NULL: use z.library pooled malloc (amihttp pattern). */
+#ifdef ZTEST_STATIC
+    strm->zalloc = zt_zalloc;
+    strm->zfree = zt_zfree;
+    strm->opaque = (APTR)&zt_opaque;
+#endif
+    /* else NULL: z.library's own pooled malloc (amihttp pattern) */
 }
+
+#ifdef ZTEST_STATIC
+/* the same for zt_static.c */
+VOID
+zt_stream_setup(z_stream *strm)
+{
+    zt_stream_clear(strm);
+}
+#endif
 
 static VOID
 zt_flush(VOID)
@@ -706,31 +993,21 @@ zt_et_fini(VOID)
     }
 }
 
+/* start timing */
 static VOID
 zt_et_reset(VOID)
 {
-    if (LowLevelBase == NULL) {
-        return;
-    }
-    zt_et_ctx.ev_hi = 0UL;
-    zt_et_ctx.ev_lo = 0UL;
     (void)ElapsedTime(&zt_et_ctx);
 }
 
+/* microseconds since zt_et_reset(), in steps of 1/65536 second */
 static ULONG
-zt_et_delta_ms(VOID)
+zt_et_delta_us(VOID)
 {
     ULONG et;
-    ULONG sec;
-    ULONG frac;
 
-    if (LowLevelBase == NULL) {
-        return 0UL;
-    }
     et = ElapsedTime(&zt_et_ctx);
-    sec = (et >> 16) & 0xFFFFUL;
-    frac = et & 0xFFFFUL;
-    return (sec * 1000UL) + ((frac * 1000UL) / 65536UL);
+    return ((et >> 16) * 1000000UL) + (((et & 0xFFFFUL) * 15625UL) / 1024UL);
 }
 
 static VOID
@@ -742,481 +1019,461 @@ zt_bench_printf(STRPTR fmt, ...)
     va_start(ap, fmt);
     vsprintf(buf, (const char *)fmt, ap);
     va_end(ap);
-    Printf("%s", buf);
+    PutStr((STRPTR)buf);
     zt_flush();
 }
 
-static VOID
-zt_bench_report(STRPTR name, ULONG bytes, ULONG iters, ULONG total_ms,
-    ULONG min_ms, ULONG max_ms)
-{
-    ULONG avg;
-    ULONG kbps;
+#define ZT_BENCH_COMPRESS2   1UL    /* Compress2(): whole call */
+#define ZT_BENCH_UNCOMPRESS  2UL    /* Uncompress(): whole call */
+#define ZT_BENCH_INFLATE     3UL    /* Inflate() of raw deflate, one call */
+#define ZT_BENCH_INFLATE4K   4UL    /* Inflate(), output in 4K pieces */
+#define ZT_BENCH_ADLER32     5UL
+#define ZT_BENCH_CRC32       6UL
 
-    if (iters == 0UL) {
+/* A timed sample repeats the call until it lasts at least this long. */
+#define ZT_BENCH_SAMPLE_US   200000UL
+#define ZT_BENCH_ENOUGH_US 2000000UL
+
+struct zt_bench {
+    ULONG kind;
+    LONG level;
+    UBYTE *plain;       /* the data */
+    ULONG plain_len;
+    UBYTE *comp;        /* zlib form, level 6 */
+    ULONG comp_len;
+    UBYTE *raw;         /* raw deflate form, level 6 */
+    ULONG raw_len;
+    UBYTE *out;         /* where the call being timed writes */
+    ULONG out_cap;
+    ULONG result;       /* its length, or the checksum */
+    z_stream strm;      /* for the two Inflate() benchmarks */
+};
+
+static struct zt_bench zt_b;
+static ULONG zt_bench_failed;
+
+/* one call of what is being timed */
+static BOOL
+zt_bench_call(VOID)
+{
+    ULONG left;
+    ULONG take;
+    LONG rc;
+
+    switch (zt_b.kind) {
+    case ZT_BENCH_COMPRESS2:
+        zt_b.result = zt_b.out_cap;
+        return (BOOL)(Compress2(zt_b.out, &zt_b.result, zt_b.plain,
+            zt_b.plain_len, zt_b.level) == Z_OK);
+    case ZT_BENCH_UNCOMPRESS:
+        zt_b.result = zt_b.plain_len;
+        return (BOOL)(Uncompress(zt_b.out, &zt_b.result, zt_b.comp,
+            zt_b.comp_len) == Z_OK);
+    case ZT_BENCH_INFLATE:
+        if (InflateReset(&zt_b.strm) != Z_OK) {
+            return FALSE;
+        }
+        zt_b.strm.next_in = zt_b.raw;
+        zt_b.strm.avail_in = zt_b.raw_len;
+        zt_b.strm.next_out = zt_b.out;
+        zt_b.strm.avail_out = zt_b.plain_len;
+        rc = Inflate(&zt_b.strm, Z_FINISH);
+        zt_b.result = zt_b.plain_len - zt_b.strm.avail_out;
+        return (BOOL)(rc == Z_STREAM_END);
+    case ZT_BENCH_INFLATE4K:
+        if (InflateReset(&zt_b.strm) != Z_OK) {
+            return FALSE;
+        }
+        zt_b.strm.next_in = zt_b.raw;
+        zt_b.strm.avail_in = zt_b.raw_len;
+        zt_b.strm.next_out = zt_b.out;
+        left = zt_b.plain_len;
+        rc = Z_OK;
+        while (rc == Z_OK) {
+            take = left < 4096UL ? left : 4096UL;
+            zt_b.strm.avail_out = take;
+            rc = Inflate(&zt_b.strm, Z_NO_FLUSH);
+            left -= take - zt_b.strm.avail_out;
+        }
+        zt_b.result = zt_b.plain_len - left;
+        return (BOOL)(rc == Z_STREAM_END);
+    case ZT_BENCH_ADLER32:
+        zt_b.result = Adler32(1UL, zt_b.plain, zt_b.plain_len);
+        return TRUE;
+    case ZT_BENCH_CRC32:
+        zt_b.result = CRC32(0UL, zt_b.plain, zt_b.plain_len);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Is what the call left right?  *check: a checksum of the output. */
+static BOOL
+zt_bench_verify(ULONG *check, UBYTE *tmp)
+{
+    ULONG len;
+
+    *check = 0UL;
+    switch (zt_b.kind) {
+    case ZT_BENCH_COMPRESS2:
+        *check = zt_ref_crc32(zt_b.out, zt_b.result);
+        len = zt_b.plain_len;
+        return (BOOL)(Uncompress(tmp, &len, zt_b.out, zt_b.result) == Z_OK
+            && len == zt_b.plain_len
+            && memcmp(tmp, zt_b.plain, len) == 0);
+    case ZT_BENCH_ADLER32:
+        return (BOOL)(zt_b.result
+            == zt_ref_adler32(zt_b.plain, zt_b.plain_len));
+    case ZT_BENCH_CRC32:
+        return (BOOL)(zt_b.result
+            == zt_ref_crc32(zt_b.plain, zt_b.plain_len));
+    default:
+        return (BOOL)(zt_b.result == zt_b.plain_len
+            && memcmp(zt_b.out, zt_b.plain, zt_b.plain_len) == 0);
+    }
+}
+
+/* passes calls in microseconds; 0 if one failed */
+static ULONG
+zt_bench_sample(ULONG passes)
+{
+    ULONG i;
+    ULONG us;
+
+    zt_et_reset();
+    for (i = 0; i < passes; i++) {
+        if (!zt_bench_call()) {
+            return 0UL;
+        }
+    }
+    us = zt_et_delta_us();
+    return us > 0UL ? us : 1UL;
+}
+
+static VOID
+zt_bench_run(char *data, char *op, ULONG kind, LONG level, UBYTE *tmp)
+{
+    ULONG passes;
+    ULONG us;
+    ULONG total;
+    ULONG min_us;
+    ULONG max_us;
+    ULONG avg;
+    ULONG bytes;
+    ULONG spent;
+    ULONG n;
+    ULONG check;
+    ULONG check2;
+    ULONG result;
+    BOOL ok;
+
+    zt_b.kind = kind;
+    zt_b.level = level;
+
+    /* once untimed, to check it */
+    memset(zt_b.out, 0xA5, zt_b.out_cap);
+    ok = zt_bench_call();
+    if (ok) {
+        ok = zt_bench_verify(&check, tmp);
+    }
+    if (!ok) {
+        zt_bench_failed++;
+        zt_bench_printf((STRPTR)"ZBench: %s %s %lu FAIL (wrong result)\n",
+            data, op, (unsigned long)zt_b.plain_len);
         return;
     }
-    avg = (total_ms + (iters / 2UL)) / iters;
-    if (total_ms > 0UL && bytes > 0UL) {
-        kbps = ((bytes * iters) / total_ms) * 1000UL / 1024UL;
-    } else {
-        kbps = 0UL;
+    result = zt_b.result;
+
+    passes = 1UL;
+    for (;;) {
+        us = zt_bench_sample(passes);
+        if (us == 0UL || us >= ZT_BENCH_SAMPLE_US || passes >= 65536UL) {
+            break;
+        }
+        passes = us < (ZT_BENCH_SAMPLE_US / 8UL) ? passes * 8UL : passes * 2UL;
     }
-    zt_bench_printf(
-        "ZBench: %s bytes=%lu iterations=%lu total_ms=%lu avg_ms=%lu min_ms=%lu max_ms=%lu ~%lu KB/s\n",
-        name, (unsigned long)bytes, (unsigned long)iters,
-        (unsigned long)total_ms, (unsigned long)avg,
-        (unsigned long)min_ms, (unsigned long)max_ms,
-        (unsigned long)kbps);
+
+    total = 0UL;
+    min_us = 0xFFFFFFFFUL;
+    max_us = 0UL;
+    /* the first sample is the one just taken; 2 seconds of them will do */
+    spent = 0UL;
+    n = 0UL;
+    while (us > 0UL) {
+        spent += us;
+        n++;
+        us = (us + (passes / 2UL)) / passes;
+        total += us;
+        if (us < min_us) {
+            min_us = us;
+        }
+        if (us > max_us) {
+            max_us = us;
+        }
+        us = 1UL;
+        if (n >= zt_bench_iters || spent >= ZT_BENCH_ENOUGH_US) {
+            break;
+        }
+        us = zt_bench_sample(passes);
+    }
+
+    /* and the last timed call must have done the same work */
+    ok = (BOOL)(us > 0UL && zt_b.result == result);
+    if (ok) {
+        ok = (BOOL)(zt_bench_verify(&check2, tmp) && check2 == check);
+    }
+    if (!ok) {
+        zt_bench_failed++;
+        zt_bench_printf((STRPTR)"ZBench: %s %s %lu FAIL (timed result)\n",
+            data, op, (unsigned long)zt_b.plain_len);
+        return;
+    }
+
+    avg = (total + (n / 2UL)) / n;
+    if (avg == 0UL) {
+        avg = 1UL;
+    }
+    /* KB/s = bytes * 1000000 / 1024 / us, in 32 bits */
+    bytes = zt_b.plain_len;
+    us = avg;
+    while (bytes > 0x3FFFFUL) {
+        bytes >>= 1;
+        us >>= 1;
+    }
+    if (us == 0UL) {
+        us = 1UL;
+    }
+    zt_bench_printf((STRPTR)
+        "ZBench: %-6s %-12s %7lu avg_us=%-8lu min=%-8lu max=%-8lu %6lu KB/s %lux%lu",
+        data, op, (unsigned long)zt_b.plain_len, (unsigned long)avg,
+        (unsigned long)min_us, (unsigned long)max_us,
+        (unsigned long)((bytes * 15625UL) / 16UL / us),
+        (unsigned long)n, (unsigned long)passes);
+    if (kind == ZT_BENCH_COMPRESS2) {
+        zt_bench_printf((STRPTR)" out=%lu/%08lx", (unsigned long)result,
+            (unsigned long)check);
+    }
+    zt_bench_printf((STRPTR)"\n");
 }
 
+/* all benchmarks on one piece of data */
 static VOID
-zt_bench_report_one(STRPTR name, ULONG ms, STRPTR detail)
+zt_bench_data(char *name, UBYTE *plain, ULONG len, BOOL sums)
 {
-    if (detail != NULL && detail[0] != '\0') {
-        zt_bench_printf("ZBench: %s ms=%lu (%s)\n",
-            name, (unsigned long)ms, detail);
+    UBYTE *tmp;
+    ULONG cap;
+    BOOL ok;
+
+    memset(&zt_b, 0, sizeof(zt_b));
+    zt_stream_clear(&zt_b.strm);
+    cap = CompressBound(len) + 64UL;
+    zt_b.plain = plain;
+    zt_b.plain_len = len;
+    zt_b.out_cap = cap;
+    zt_b.comp = (UBYTE *)AllocMem(cap, MEMF_ANY);
+    zt_b.raw = (UBYTE *)AllocMem(cap, MEMF_ANY);
+    zt_b.out = (UBYTE *)AllocMem(cap, MEMF_ANY);
+    tmp = (UBYTE *)AllocMem(cap, MEMF_ANY);
+
+    ok = (BOOL)(zt_b.comp != NULL && zt_b.raw != NULL && zt_b.out != NULL
+        && tmp != NULL);
+    if (ok) {
+        zt_b.comp_len = cap;
+        ok = (BOOL)(Compress2(zt_b.comp, &zt_b.comp_len, plain, len, 6L)
+                == Z_OK
+            && zt_stress_deflate_all(plain, len, 6L, ZT_RAW_WINDOW,
+                zt_b.raw, cap, &zt_b.raw_len, FALSE)
+            && InflateInit2(&zt_b.strm, ZT_RAW_WINDOW) == Z_OK);
+    }
+    if (ok) {
+        zt_bench_run(name, "compress_l1", ZT_BENCH_COMPRESS2, 1L, tmp);
+        zt_bench_run(name, "compress_l6", ZT_BENCH_COMPRESS2, 6L, tmp);
+        zt_bench_run(name, "compress_l9", ZT_BENCH_COMPRESS2, 9L, tmp);
+        zt_bench_run(name, "uncompress", ZT_BENCH_UNCOMPRESS, 0L, tmp);
+        zt_bench_run(name, "inflate_raw", ZT_BENCH_INFLATE, 0L, tmp);
+        zt_bench_run(name, "inflate_4k", ZT_BENCH_INFLATE4K, 0L, tmp);
+        if (sums) {
+            zt_bench_run(name, "adler32", ZT_BENCH_ADLER32, 0L, tmp);
+            zt_bench_run(name, "crc32", ZT_BENCH_CRC32, 0L, tmp);
+        }
+        InflateEnd(&zt_b.strm);
     } else {
-        zt_bench_printf("ZBench: %s ms=%lu\n",
-            name, (unsigned long)ms);
+        zt_bench_failed++;
+        zt_bench_printf((STRPTR)"ZBench: %s FAIL (memory or set-up)\n", name);
+    }
+    if (tmp != NULL) {
+        FreeMem(tmp, cap);
+    }
+    if (zt_b.out != NULL) {
+        FreeMem(zt_b.out, cap);
+    }
+    if (zt_b.raw != NULL) {
+        FreeMem(zt_b.raw, cap);
+    }
+    if (zt_b.comp != NULL) {
+        FreeMem(zt_b.comp, cap);
     }
 }
 
+/* the whole of a file; *len 0 if it cannot be read */
 static UBYTE *
-zt_bench_alloc_payload(ULONG size)
+zt_load_file(char *name, ULONG *len)
 {
-    static const char pattern[] =
-        "Hello, Amiga! The quick brown fox jumps over the lazy dog. ";
+    BPTR fh;
+    LONG size;
     UBYTE *buf;
-    ULONG i;
-    ULONG plen;
 
-    buf = (UBYTE *)AllocMem(size, MEMF_ANY);
-    if (buf == NULL) {
+    *len = 0UL;
+    fh = Open((STRPTR)name, MODE_OLDFILE);
+    if (fh == (BPTR)0) {
         return NULL;
     }
-    plen = (ULONG)strlen(pattern);
-    for (i = 0; i < size; i++) {
-        buf[i] = (UBYTE)pattern[i % plen];
+    buf = NULL;
+    (void)Seek(fh, 0L, OFFSET_END);
+    size = Seek(fh, 0L, OFFSET_BEGINNING);
+    if (size > 0L) {
+        buf = (UBYTE *)AllocMem((ULONG)size, MEMF_ANY);
+        if (buf != NULL && Read(fh, buf, size) != size) {
+            FreeMem(buf, (ULONG)size);
+            buf = NULL;
+        }
+        if (buf != NULL) {
+            *len = (ULONG)size;
+        }
     }
+    Close(fh);
     return buf;
 }
 
-static ULONG
-zt_bench_compress2_ms(CONST_APTR src, ULONG src_len, LONG level)
+#ifdef ZTEST_STATIC
+static VOID
+zt_print_build(char *who)
 {
-    UBYTE *dest;
-    ULONG dest_len;
-    ULONG bound;
-    ULONG ms;
-    LONG rc;
-
-    bound = CompressBound(src_len);
-    dest = (UBYTE *)AllocMem(bound, MEMF_ANY);
-    if (dest == NULL) {
-        return 0UL;
-    }
-
-    zt_et_reset();
-    dest_len = bound;
-    rc = Compress2(dest, &dest_len, src, src_len, level);
-    ms = zt_et_delta_ms();
-
-    FreeMem(dest, bound);
-    if (rc != Z_OK) {
-        return 0UL;
-    }
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
+    zt_bench_printf((STRPTR)"%s: static zlib.lib %s\n", who,
+        (char *)ZlibVersion());
 }
-
-static ULONG
-zt_bench_uncompress_ms(CONST_APTR comp, ULONG comp_len, ULONG plain_len)
+#else
+/*
+ * An unused z.library stays in memory after its file is replaced, and the
+ * next program would be given the old one.  Take it out, so that the library
+ * tested is the one in LIBS:.
+ */
+static VOID
+zt_drop_old_library(VOID)
 {
-    UBYTE *dest;
-    ULONG dest_len;
-    ULONG ms;
-    LONG rc;
+    struct Library *lib;
 
-    dest = (UBYTE *)AllocMem(plain_len, MEMF_ANY);
-    if (dest == NULL) {
-        return 0UL;
+    Forbid();
+    lib = (struct Library *)FindName(&SysBase->LibList,
+        (STRPTR)"z.library");
+    if (lib != NULL && lib->lib_OpenCnt == 0) {
+        RemLibrary(lib);
     }
-
-    zt_et_reset();
-    dest_len = plain_len;
-    rc = Uncompress(dest, &dest_len, comp, comp_len);
-    ms = zt_et_delta_ms();
-
-    FreeMem(dest, plain_len);
-    if (rc != Z_OK || dest_len != plain_len) {
-        return 0UL;
-    }
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
-}
-
-static ULONG
-zt_bench_deflate_ms(CONST_APTR src, ULONG src_len, LONG level)
-{
-    z_stream strm;
-    UBYTE *dest;
-    ULONG bound;
-    ULONG ms;
-    LONG rc;
-
-    bound = src_len + (src_len / 10UL) + 128UL;
-    dest = (UBYTE *)AllocMem(bound, MEMF_ANY);
-    if (dest == NULL) {
-        return 0UL;
-    }
-
-    zt_stream_clear(&strm);
-    rc = DeflateInit2(&strm, level, Z_DEFLATED, ZT_RAW_WINDOW, 8,
-        Z_DEFAULT_STRATEGY);
-    if (rc != Z_OK) {
-        FreeMem(dest, bound);
-        return 0UL;
-    }
-
-    zt_et_reset();
-    strm.next_in = (UBYTE *)src;
-    strm.avail_in = src_len;
-    strm.next_out = dest;
-    strm.avail_out = bound;
-    rc = Deflate(&strm, Z_FINISH);
-    ms = zt_et_delta_ms();
-    DeflateEnd(&strm);
-
-    FreeMem(dest, bound);
-    if (rc != Z_STREAM_END) {
-        return 0UL;
-    }
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
-}
-
-static ULONG
-zt_bench_inflate_ms(CONST_APTR comp, ULONG comp_len, ULONG plain_len)
-{
-    z_stream strm;
-    UBYTE *dest;
-    ULONG ms;
-    LONG rc;
-
-    dest = (UBYTE *)AllocMem(plain_len, MEMF_ANY);
-    if (dest == NULL) {
-        return 0UL;
-    }
-
-    zt_stream_clear(&strm);
-    rc = InflateInit2(&strm, ZT_RAW_WINDOW);
-    if (rc != Z_OK) {
-        FreeMem(dest, plain_len);
-        return 0UL;
-    }
-
-    zt_et_reset();
-    strm.next_in = (UBYTE *)comp;
-    strm.avail_in = comp_len;
-    strm.next_out = dest;
-    strm.avail_out = plain_len;
-    rc = Inflate(&strm, Z_FINISH);
-    ms = zt_et_delta_ms();
-    InflateEnd(&strm);
-
-    FreeMem(dest, plain_len);
-    if (rc != Z_STREAM_END) {
-        return 0UL;
-    }
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
-}
-
-static ULONG
-zt_bench_adler32_ms(CONST_APTR src, ULONG src_len)
-{
-    ULONG ms;
-
-    zt_et_reset();
-    (void)Adler32(Adler32(0, NULL, 0), src, src_len);
-    ms = zt_et_delta_ms();
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
-}
-
-static ULONG
-zt_bench_crc32_ms(CONST_APTR src, ULONG src_len)
-{
-    ULONG ms;
-
-    zt_et_reset();
-    (void)CRC32(CRC32(0, NULL, 0), src, src_len);
-    ms = zt_et_delta_ms();
-    if (ms == 0UL) {
-        ms = 1UL;
-    }
-    return ms;
+    zt_library_in_use = (BOOL)(FindName(&SysBase->LibList,
+        (STRPTR)"z.library") != NULL);
+    Permit();
 }
 
 static VOID
-zt_bench_loop(STRPTR name, ULONG bytes, ULONG (*fn)(VOID))
+zt_print_build(char *who)
 {
-    ULONG i;
-    ULONG total;
-    ULONG min_ms;
-    ULONG max_ms;
-    ULONG ms;
-    ULONG ok;
+    UBYTE *file;
+    ULONG len;
 
-    total = 0UL;
-    min_ms = 0xFFFFFFFFUL;
-    max_ms = 0UL;
-    ok = 0UL;
-
-    for (i = 0; i < zt_bench_iters; i++) {
-        ms = fn();
-        if (ms == 0UL) {
-            zt_bench_printf("ZBench: %s iter=%lu failed\n",
-                name, (unsigned long)i);
-            continue;
-        }
-        ok++;
-        total += ms;
-        if (ms < min_ms) {
-            min_ms = ms;
-        }
-        if (ms > max_ms) {
-            max_ms = ms;
-        }
-    }
-
-    if (ok == 0UL) {
-        zt_bench_printf("ZBench: %s FAILED (no successful iterations)\n", name);
+    zt_bench_printf((STRPTR)"%s: library=%s\n", who,
+        ZBase->lib_IdString != NULL ? (char *)ZBase->lib_IdString : "?");
+    if (zt_library_in_use) {
+        zt_bench_printf((STRPTR)"%s: build=unknown (z.library was already "
+            "in use, so it may not be the one in LIBS:)\n", who);
         return;
     }
-    zt_bench_report(name, bytes, ok, total, min_ms, max_ms);
+    file = zt_load_file("LIBS:z.library", &len);
+    if (file == NULL) {
+        zt_bench_printf((STRPTR)"%s: build=unknown\n", who);
+        return;
+    }
+    zt_bench_printf((STRPTR)"%s: build=%08lx size=%lu\n", who,
+        (unsigned long)zt_ref_crc32(file, len), (unsigned long)len);
+    FreeMem(file, len);
 }
-
-/* Bench context passed through a single fn pointer for zt_bench_loop. */
-struct zt_bench_ctx {
-    CONST_APTR src;
-    ULONG src_len;
-    CONST_APTR comp;
-    ULONG comp_len;
-    CONST_APTR raw_comp;
-    ULONG raw_comp_len;
-    ULONG plain_len;
-    LONG level;
-    ULONG kind;
-};
-
-#define ZT_BENCH_COMPRESS2  1
-#define ZT_BENCH_UNCOMPRESS 2
-#define ZT_BENCH_DEFLATE    3
-#define ZT_BENCH_INFLATE    4
-#define ZT_BENCH_ADLER32    5
-#define ZT_BENCH_CRC32      6
-
-static struct zt_bench_ctx zt_bench_active;
-
-static ULONG
-zt_bench_dispatch(VOID)
-{
-    switch (zt_bench_active.kind) {
-    case ZT_BENCH_COMPRESS2:
-        return zt_bench_compress2_ms(zt_bench_active.src,
-            zt_bench_active.src_len, zt_bench_active.level);
-    case ZT_BENCH_UNCOMPRESS:
-        return zt_bench_uncompress_ms(zt_bench_active.comp,
-            zt_bench_active.comp_len, zt_bench_active.plain_len);
-    case ZT_BENCH_DEFLATE:
-        return zt_bench_deflate_ms(zt_bench_active.src,
-            zt_bench_active.src_len, zt_bench_active.level);
-    case ZT_BENCH_INFLATE:
-        return zt_bench_inflate_ms(zt_bench_active.raw_comp,
-            zt_bench_active.raw_comp_len, zt_bench_active.plain_len);
-    case ZT_BENCH_ADLER32:
-        return zt_bench_adler32_ms(zt_bench_active.src,
-            zt_bench_active.src_len);
-    case ZT_BENCH_CRC32:
-        return zt_bench_crc32_ms(zt_bench_active.src,
-            zt_bench_active.src_len);
-    default:
-        return 0UL;
-    }
-}
-
-static BOOL
-zt_bench_raw_compress(CONST_APTR src, ULONG src_len, UBYTE *dest, ULONG dest_cap,
-    ULONG *out_len)
-{
-    z_stream strm;
-    LONG rc;
-
-    zt_stream_clear(&strm);
-    rc = DeflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED, ZT_RAW_WINDOW, 8,
-        Z_DEFAULT_STRATEGY);
-    if (rc != Z_OK) {
-        return FALSE;
-    }
-    strm.next_in = (UBYTE *)src;
-    strm.avail_in = src_len;
-    strm.next_out = dest;
-    strm.avail_out = dest_cap;
-    rc = Deflate(&strm, Z_FINISH);
-    *out_len = dest_cap - strm.avail_out;
-    DeflateEnd(&strm);
-    return (BOOL)(rc == Z_STREAM_END);
-}
-
-static VOID
-zt_bench_size(ULONG size, char *label)
-{
-    UBYTE *plain;
-    UBYTE *comp;
-    UBYTE *raw_comp;
-    ULONG comp_len;
-    ULONG raw_comp_len;
-    ULONG bound;
-    ULONG raw_bound;
-    LONG rc;
-    char name[80];
-
-    plain = zt_bench_alloc_payload(size);
-    if (plain == NULL) {
-        zt_bench_printf("ZBench: (skip %lu bytes; no payload mem)\n",
-            (unsigned long)size);
-        return;
-    }
-
-    bound = CompressBound(size);
-    comp = (UBYTE *)AllocMem(bound, MEMF_ANY);
-    if (comp == NULL) {
-        FreeMem(plain, size);
-        zt_bench_printf("ZBench: (skip %lu bytes; no compress mem)\n",
-            (unsigned long)size);
-        return;
-    }
-
-    comp_len = bound;
-    rc = Compress2(comp, &comp_len, plain, size, Z_DEFAULT_COMPRESSION);
-    if (rc != Z_OK) {
-        FreeMem(comp, bound);
-        FreeMem(plain, size);
-        zt_bench_printf("ZBench: (skip %lu bytes; pre-compress failed rc=%ld)\n",
-            (unsigned long)size, (long)rc);
-        return;
-    }
-
-    raw_bound = size + (size / 10UL) + 128UL;
-    raw_comp = (UBYTE *)AllocMem(raw_bound, MEMF_ANY);
-    if (raw_comp == NULL) {
-        FreeMem(comp, bound);
-        FreeMem(plain, size);
-        zt_bench_printf("ZBench: (skip %lu bytes; no raw compress mem)\n",
-            (unsigned long)size);
-        return;
-    }
-    if (!zt_bench_raw_compress(plain, size, raw_comp, raw_bound, &raw_comp_len)) {
-        FreeMem(raw_comp, raw_bound);
-        FreeMem(comp, bound);
-        FreeMem(plain, size);
-        zt_bench_printf("ZBench: (skip %lu bytes; raw pre-compress failed)\n",
-            (unsigned long)size);
-        return;
-    }
-
-    sprintf(label, "%lu", (unsigned long)size);
-
-    zt_bench_active.src = plain;
-    zt_bench_active.src_len = size;
-    zt_bench_active.comp = comp;
-    zt_bench_active.comp_len = comp_len;
-    zt_bench_active.raw_comp = raw_comp;
-    zt_bench_active.raw_comp_len = raw_comp_len;
-    zt_bench_active.plain_len = size;
-
-    zt_bench_active.level = 1;
-    zt_bench_active.kind = ZT_BENCH_COMPRESS2;
-    sprintf(name, "compress2_l1_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    zt_bench_active.level = 6;
-    sprintf(name, "compress2_l6_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    zt_bench_active.level = 9;
-    sprintf(name, "compress2_l9_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    zt_bench_active.kind = ZT_BENCH_UNCOMPRESS;
-    sprintf(name, "uncompress_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    zt_bench_active.level = Z_DEFAULT_COMPRESSION;
-    zt_bench_active.kind = ZT_BENCH_DEFLATE;
-    sprintf(name, "deflate_raw_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    zt_bench_active.kind = ZT_BENCH_INFLATE;
-    sprintf(name, "inflate_raw_%s", label);
-    zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-    if (size >= ZT_BENCH_4K) {
-        zt_bench_active.kind = ZT_BENCH_ADLER32;
-        sprintf(name, "adler32_%s", label);
-        zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-
-        zt_bench_active.kind = ZT_BENCH_CRC32;
-        sprintf(name, "crc32_%s", label);
-        zt_bench_loop((STRPTR)name, size, zt_bench_dispatch);
-    }
-
-    FreeMem(raw_comp, raw_bound);
-    FreeMem(comp, bound);
-    FreeMem(plain, size);
-}
+#endif
 
 static VOID
 zt_run_bench(VOID)
 {
-    char label[16];
+    UBYTE *plain;
+    ULONG len;
+    ULONG k;
+    BYTE oldpri;
 
+    zt_bench_failed = 0UL;
     zt_et_init();
     if (LowLevelBase == NULL) {
-        zt_bench_printf("ZBench: lowlevel.library not available (need V40+)\n");
+        zt_bench_failed++;
+        zt_bench_printf((STRPTR)
+            "ZBench: FAIL lowlevel.library not available (need V40+)\n");
         return;
     }
 
-    if (ZBase != NULL && ZBase->lib_IdString != NULL) {
-        zt_bench_printf("ZBench: library=%s\n", ZBase->lib_IdString);
+    zt_print_build("ZBench");
+    oldpri = SetTaskPri(FindTask(NULL), 10L);
+
+    if (zt_bench_file != NULL) {
+        plain = zt_load_file(zt_bench_file, &len);
+        if (plain == NULL) {
+            zt_bench_failed++;
+            zt_bench_printf((STRPTR)"ZBench: FAIL cannot read %s\n",
+                zt_bench_file);
+        } else {
+            zt_bench_data("file", plain, len, TRUE);
+            FreeMem(plain, len);
+        }
     } else {
-        zt_bench_printf("ZBench: library=(unknown)\n");
+        plain = (UBYTE *)AllocMem(ZT_BENCH_64K, MEMF_ANY);
+        if (plain == NULL) {
+            zt_bench_failed++;
+            zt_bench_printf((STRPTR)"ZBench: FAIL no memory\n");
+        } else {
+            zt_bench_printf((STRPTR)
+                "ZBench: samples=%lu cpu=%04lx memory=%s\n",
+                (unsigned long)zt_bench_iters,
+                (unsigned long)SysBase->AttnFlags,
+                (TypeOfMem(plain) & MEMF_CHIP) ? "chip" : "fast");
+            for (k = 0; k < ZT_KINDS; k++) {
+                zt_fill(plain, ZT_BENCH_64K, k, ZT_SEED);
+                if (zt_ref_crc32(plain, ZT_BENCH_64K) != zt_kinds[k].crc) {
+                    zt_bench_failed++;
+                    zt_bench_printf((STRPTR)
+                        "ZBench: %s FAIL (test data is wrong)\n",
+                        zt_kinds[k].name);
+                    continue;
+                }
+                if (k == ZT_TEXT) {
+                    /* small jobs: mostly the cost of setting up */
+                    zt_bench_data(zt_kinds[k].name, plain, ZT_BENCH_4K, TRUE);
+                }
+                zt_bench_data(zt_kinds[k].name, plain, ZT_BENCH_64K,
+                    (BOOL)(k == ZT_TEXT));
+            }
+            FreeMem(plain, ZT_BENCH_64K);
+        }
     }
 
-    zt_bench_printf("ZBench: iterations=%lu\n",
-        (unsigned long)zt_bench_iters);
-
-    zt_bench_size(ZT_BENCH_4K, label);
-    zt_bench_size(ZT_BENCH_64K, label);
-
+    (void)SetTaskPri(FindTask(NULL), (LONG)oldpri);
+    if (zt_bench_failed == 0UL) {
+        zt_bench_printf((STRPTR)"ZBench: every result checked, all correct\n");
+    } else {
+        zt_bench_printf((STRPTR)"ZBench: %lu FAILED\n",
+            (unsigned long)zt_bench_failed);
+    }
     zt_et_fini();
 }
 
+#ifndef ZTEST_STATIC
 static BOOL
 zt_test_open(VOID)
 {
+    zt_drop_old_library();
     ZBase = OpenLibrary((STRPTR)"z.library", 2);
     if (ZBase == NULL) {
         zt_note("OpenLibrary(z.library,2)", FALSE, (STRPTR)"not found");
@@ -1225,6 +1482,7 @@ zt_test_open(VOID)
     zt_note("OpenLibrary(z.library,2)", TRUE, NULL);
     return TRUE;
 }
+#endif
 
 static VOID
 zt_test_version(VOID)
@@ -1467,16 +1725,7 @@ zt_inflate_chunked(z_stream *strm, CONST_APTR in, ULONG in_len,
             *out_len = produced;
             return TRUE;
         }
-        if (rc == Z_BUF_ERROR && flush == Z_FINISH) {
-            if (produced > 0) {
-                *out_len = produced;
-                return TRUE;
-            }
-        }
-        if (rc != Z_OK && rc != Z_BUF_ERROR) {
-            return FALSE;
-        }
-        if (flush == Z_FINISH && produced == out_cap) {
+        if (rc != Z_OK || (flush == Z_FINISH && produced == out_cap)) {
             return FALSE;
         }
     }
@@ -1692,6 +1941,12 @@ zt_test_deflate_stream_ops(VOID)
         zt_note("DeflateParams", FALSE, (STRPTR)"second half");
         return;
     }
+    len_b = sizeof(comp_b);
+    if (Uncompress(comp_b, &len_b, comp_a, len_a) != Z_OK || len_b != src_len
+        || memcmp(comp_b, zt_plain_hello, src_len) != 0) {
+        zt_note("DeflateParams", FALSE, (STRPTR)"mismatch");
+        return;
+    }
     zt_note("DeflateParams", TRUE, NULL);
 }
 
@@ -1867,7 +2122,7 @@ zt_test_raw_prime(VOID)
         zt_note_zerr("DeflatePrime setup", rc);
         return;
     }
-    rc = DeflatePrime(&dstrm, 0, 0);
+    rc = DeflatePrime(&dstrm, 3, 5);
     if (rc != Z_OK) {
         DeflateEnd(&dstrm);
         zt_note("DeflatePrime", FALSE, NULL);
@@ -1888,14 +2143,16 @@ zt_test_raw_prime(VOID)
         zt_note_zerr("InflatePrime setup", rc);
         return;
     }
-    rc = InflatePrime(&istrm, 0, 0);
+    /* the other five bits of that byte start the stream */
+    rc = InflatePrime(&istrm, 5, comp[0] >> 3);
     if (rc != Z_OK) {
         InflateEnd(&istrm);
         zt_note("InflatePrime", FALSE, NULL);
         return;
     }
     zt_note("InflatePrime", TRUE, NULL);
-    if (!zt_inflate_buffer(&istrm, comp, comp_len,
+    if ((comp[0] & 7) != 5
+        || !zt_inflate_buffer(&istrm, comp + 1, comp_len - 1,
             plain, sizeof(plain) - 1, &plain_len)) {
         InflateEnd(&istrm);
         zt_note("InflatePrime", FALSE, (STRPTR)"inflate");
@@ -1918,7 +2175,7 @@ zt_test_inflate_stream_ops(VOID)
     z_stream copy;
     UBYTE comp[256];
     UBYTE out[128];
-    UBYTE dict[32768];
+    UBYTE *dict;                /* 32K: not on the stack */
     ULONG out_len;
     ULONG dict_len;
     ULONG src_len;
@@ -2001,22 +2258,36 @@ zt_test_inflate_stream_ops(VOID)
         zt_note_zerr("InflateCopy dest setup", rc);
         return;
     }
-    if (!zt_inflate_chunked(&strm, zt_gzip_hello, sizeof(zt_gzip_hello),
-            out, sizeof(out) - 1, &out_len, 8)) {
+    InflateEnd(&copy);
+    strm.next_in = (UBYTE *)zt_gzip_hello;
+    strm.avail_in = sizeof(zt_gzip_hello);
+    strm.next_out = out;
+    strm.avail_out = 6;
+    rc = Inflate(&strm, Z_NO_FLUSH);
+    if (rc != Z_OK || strm.avail_out != 0) {
         InflateEnd(&strm);
-        InflateEnd(&copy);
         zt_note("InflateCopy", FALSE, (STRPTR)"source inflate");
         return;
     }
     rc = InflateCopy(&copy, &strm);
     if (rc != Z_OK) {
         InflateEnd(&strm);
-        InflateEnd(&copy);
         zt_note("InflateCopy", FALSE, NULL);
         return;
     }
-    InflateEnd(&strm);
+    InflateEnd(&strm);      /* the copy must not need it */
+    memset(out + 6, 0, sizeof(out) - 6);
+    copy.next_out = out + 6;
+    copy.avail_out = sizeof(out) - 6;
+    rc = Inflate(&copy, Z_FINISH);
+    out_len = sizeof(out) - copy.avail_out;
     InflateEnd(&copy);
+    if (rc != Z_STREAM_END
+        || out_len != (ULONG)strlen((char *)zt_plain_hello)
+        || memcmp(out, zt_plain_hello, out_len) != 0) {
+        zt_note("InflateCopy", FALSE, (STRPTR)"mismatch");
+        return;
+    }
     zt_note("InflateCopy", TRUE, NULL);
 
     zt_stream_clear(&strm);
@@ -2035,14 +2306,22 @@ zt_test_inflate_stream_ops(VOID)
         zt_note("InflateGetDictionary", FALSE, (STRPTR)"partial inflate");
         return;
     }
-    dict_len = sizeof(dict);
-    rc = InflateGetDictionary(&strm, dict, &dict_len);
-    if (rc != Z_OK) {
+    dict = (UBYTE *)AllocMem(32768UL, MEMF_ANY);
+    if (dict == NULL) {
         InflateEnd(&strm);
-        zt_note("InflateGetDictionary", FALSE, NULL);
+        zt_note("InflateGetDictionary", FALSE, (STRPTR)"no mem");
         return;
     }
+    dict_len = 32768UL;
+    rc = InflateGetDictionary(&strm, dict, &dict_len);
     InflateEnd(&strm);
+    if (rc != Z_OK || dict_len != 8UL
+        || memcmp(dict, zt_dict_src, 8) != 0) {
+        FreeMem(dict, 32768UL);
+        zt_note("InflateGetDictionary", FALSE, (STRPTR)"mismatch");
+        return;
+    }
+    FreeMem(dict, 32768UL);
     zt_note("InflateGetDictionary", TRUE, NULL);
 
     zt_stream_clear(&strm);
@@ -2066,85 +2345,289 @@ zt_test_inflate_stream_ops(VOID)
     zt_note("InflateValidate", TRUE, NULL);
 }
 
+/*
+ * CRC32() and Adler32() against zt_ref_*, for every length around the sizes
+ * where zlib changes method, at every alignment, and in two pieces.
+ */
+static VOID
+zt_test_checksum_lengths(VOID)
+{
+    UBYTE *buf;
+    ULONG off;
+    ULONG len;
+    ULONG k;
+    ULONG crc;
+    ULONG adler;
+    char detail[64];
+
+    buf = (UBYTE *)AllocMem(ZT_BENCH_64K, MEMF_ANY);
+    if (buf == NULL) {
+        zt_note("CRC32/Adler32 lengths", FALSE, (STRPTR)"no mem");
+        return;
+    }
+    zt_fill(buf, ZT_BENCH_64K, ZT_RANDOM, ZT_SEED);
+    for (off = 0; off < 4UL; off++) {
+        for (len = 0; len < 130UL; len++) {
+            crc = zt_ref_crc32(buf + off, len);
+            adler = zt_ref_adler32(buf + off, len);
+            k = len / 3UL;
+            if (CRC32(0UL, buf + off, len) != crc
+                || CRC32(CRC32(0UL, buf + off, k), buf + off + k, len - k)
+                    != crc
+                || CRC32Combine(CRC32(0UL, buf + off, k),
+                    CRC32(0UL, buf + off + k, len - k), len - k) != crc
+                || Adler32(1UL, buf + off, len) != adler
+                || Adler32(Adler32(1UL, buf + off, k), buf + off + k,
+                    len - k) != adler) {
+                sprintf(detail, "offset=%lu length=%lu",
+                    (unsigned long)off, (unsigned long)len);
+                FreeMem(buf, ZT_BENCH_64K);
+                zt_note("CRC32/Adler32 lengths", FALSE, (STRPTR)detail);
+                return;
+            }
+        }
+    }
+    zt_note("CRC32/Adler32 lengths", TRUE, NULL);
+
+    for (k = 0; k < ZT_KINDS; k++) {
+        zt_fill(buf, ZT_BENCH_64K, k, ZT_SEED);
+        if (CRC32(0UL, buf, ZT_BENCH_64K) != zt_kinds[k].crc
+            || Adler32(1UL, buf, ZT_BENCH_64K) != zt_kinds[k].adler) {
+            FreeMem(buf, ZT_BENCH_64K);
+            zt_note("CRC32/Adler32 64K", FALSE, (STRPTR)zt_kinds[k].name);
+            return;
+        }
+    }
+    FreeMem(buf, ZT_BENCH_64K);
+    zt_note("CRC32/Adler32 64K", TRUE, NULL);
+}
+
+/*
+ * Data with a copy of every length from 3 to 258 bytes, each followed by a
+ * byte that does not match: first from up to 32K back, then from 1 to 16
+ * bytes back, where a copy overlaps itself.  It is read back in pieces of
+ * several sizes; those of 4096 fill the 32K window exactly.
+ */
+#define ZT_MATCH_HEAD   4096UL
+#define ZT_MATCH_SIZE   (ZT_MATCH_HEAD + 2UL * 33664UL)
+
+static VOID
+zt_test_match_lengths(VOID)
+{
+    static const LONG levels[4] = { 1L, 4L, 6L, 9L };
+    static const ULONG slices[4] = {
+        ZT_MATCH_SIZE, 4096UL, 1000UL, 32768UL
+    };
+    UBYTE *plain;
+    UBYTE *comp;
+    UBYTE *out;
+    z_stream strm;
+    ULONG comp_cap;
+    ULONG comp_len;
+    ULONG pos;
+    ULONG len;
+    ULONG dist;
+    ULONG round;
+    ULONG k;
+    ULONG i;
+    LONG rc;
+    BOOL ok;
+    char detail[64];
+
+    comp_cap = CompressBound(ZT_MATCH_SIZE);
+    plain = (UBYTE *)AllocMem(ZT_MATCH_SIZE, MEMF_ANY);
+    comp = (UBYTE *)AllocMem(comp_cap, MEMF_ANY);
+    out = (UBYTE *)AllocMem(ZT_MATCH_SIZE, MEMF_ANY);
+    ok = (BOOL)(plain != NULL && comp != NULL && out != NULL);
+    detail[0] = '\0';
+    if (!ok) {
+        strcpy(detail, "no mem");
+    }
+
+    if (ok) {
+        zt_fill(plain, ZT_MATCH_SIZE, ZT_RANDOM, ZT_SEED);
+        pos = ZT_MATCH_HEAD;
+        for (round = 0; round < 2UL; round++) {
+            for (len = 3UL; len <= 258UL; len++) {
+                if (round == 0UL) {
+                    dist = pos > 32000UL ? 32000UL : pos;
+                    dist -= (len * 7UL) & 1023UL;
+                } else {
+                    dist = (len & 15UL) + 1UL;
+                }
+                for (i = 0; i < len; i++) {
+                    plain[pos + i] = plain[pos + i - dist];
+                }
+                pos += len;
+                plain[pos] = (UBYTE)(plain[pos - dist] ^ 0x55);
+                pos++;
+            }
+        }
+    }
+
+    for (k = 0; ok && k < 4UL; k++) {
+        comp_len = comp_cap;
+        rc = Compress2(comp, &comp_len, plain, ZT_MATCH_SIZE, levels[k]);
+        if (rc != Z_OK || comp_len > ZT_MATCH_SIZE / 2UL) {
+            ok = FALSE;
+            sprintf(detail, "level=%ld compress rc=%ld size=%lu",
+                (long)levels[k], (long)rc, (unsigned long)comp_len);
+            break;
+        }
+        for (i = 0; ok && i < 4UL; i++) {
+            memset(out, 0, ZT_MATCH_SIZE);
+            zt_stream_clear(&strm);
+            strm.next_in = comp;
+            strm.avail_in = comp_len;
+            rc = InflateInit(&strm);
+            if (rc == Z_OK) {
+                strm.next_out = out;
+                do {
+                    pos = ZT_MATCH_SIZE - strm.total_out;
+                    strm.avail_out = pos < slices[i] ? pos : slices[i];
+                    rc = Inflate(&strm, Z_NO_FLUSH);
+                } while (rc == Z_OK);
+                InflateEnd(&strm);
+            }
+            if (rc != Z_STREAM_END || strm.total_out != ZT_MATCH_SIZE
+                || memcmp(out, plain, ZT_MATCH_SIZE) != 0) {
+                ok = FALSE;
+                sprintf(detail, "level=%ld slice=%lu rc=%ld",
+                    (long)levels[k], (unsigned long)slices[i], (long)rc);
+            }
+        }
+    }
+
+    if (plain != NULL) {
+        FreeMem(plain, ZT_MATCH_SIZE);
+    }
+    if (comp != NULL) {
+        FreeMem(comp, comp_cap);
+    }
+    if (out != NULL) {
+        FreeMem(out, ZT_MATCH_SIZE);
+    }
+    zt_note("Match lengths and distances", ok, (STRPTR)detail);
+}
+
+/*
+ * After damage in the first part, InflateSync() must find the flush point
+ * and Inflate() must then give the second part.
+ */
 static VOID
 zt_test_inflate_sync(VOID)
 {
-    z_stream dstrm;
-    z_stream istrm;
+    z_stream strm;
     UBYTE comp[256];
-    UBYTE corrupt[256];
+    UBYTE out[128];
     ULONG src_len;
+    ULONG half;
     ULONG comp_len;
+    ULONG out_len;
     LONG rc;
 
     src_len = (ULONG)strlen((char *)zt_dict_src);
-    zt_stream_clear(&dstrm);
-    rc = DeflateInit(&dstrm, Z_DEFAULT_COMPRESSION);
+    half = src_len / 2UL;
+    zt_stream_clear(&strm);
+    rc = DeflateInit(&strm, Z_DEFAULT_COMPRESSION);
     if (rc != Z_OK) {
         zt_note_zerr("InflateSync setup", rc);
         return;
     }
-    dstrm.next_in = (UBYTE *)zt_dict_src;
-    dstrm.avail_in = src_len / 2;
-    dstrm.next_out = comp;
-    dstrm.avail_out = sizeof(comp);
-    rc = Deflate(&dstrm, Z_FULL_FLUSH);
-    if (rc != Z_OK) {
-        DeflateEnd(&dstrm);
-        zt_note("InflateSync", FALSE, (STRPTR)"deflate flush");
-        return;
+    strm.next_in = (UBYTE *)zt_dict_src;
+    strm.avail_in = half;
+    strm.next_out = comp;
+    strm.avail_out = sizeof(comp);
+    rc = Deflate(&strm, Z_FULL_FLUSH);
+    if (rc == Z_OK) {
+        strm.next_in = ((UBYTE *)zt_dict_src) + half;
+        strm.avail_in = src_len - half;
+        rc = Deflate(&strm, Z_FINISH);
     }
-    dstrm.next_in = ((UBYTE *)zt_dict_src) + (src_len / 2);
-    dstrm.avail_in = src_len - (src_len / 2);
-    rc = Deflate(&dstrm, Z_FINISH);
-    comp_len = sizeof(comp) - dstrm.avail_out;
-    DeflateEnd(&dstrm);
-    if (rc != Z_STREAM_END || comp_len < 8) {
-        zt_note("InflateSync", FALSE, (STRPTR)"deflate finish");
+    comp_len = sizeof(comp) - strm.avail_out;
+    DeflateEnd(&strm);
+    if (rc != Z_STREAM_END) {
+        zt_note("InflateSync", FALSE, (STRPTR)"deflate");
         return;
     }
 
-    memcpy(corrupt, comp, comp_len);
-    if (comp_len > 4) {
-        corrupt[comp_len / 2] ^= 0x01;
-    }
-
-    zt_stream_clear(&istrm);
-    rc = InflateInit(&istrm);
+    comp[2] |= 0x06;    /* block type 3 does not exist */
+    zt_stream_clear(&strm);
+    rc = InflateInit(&strm);
     if (rc != Z_OK) {
         zt_note_zerr("InflateSync inflate setup", rc);
         return;
     }
-    istrm.next_in = corrupt;
-    istrm.avail_in = comp_len;
-    istrm.next_out = comp;
-    istrm.avail_out = sizeof(comp);
-    (void)Inflate(&istrm, Z_NO_FLUSH);
-    rc = InflateSync(&istrm);
-    InflateEnd(&istrm);
-    if (rc != Z_OK && rc != Z_DATA_ERROR && rc != Z_BUF_ERROR) {
-        zt_note("InflateSync", FALSE, (STRPTR)"unexpected rc");
+    strm.next_in = comp;
+    strm.avail_in = comp_len;
+    strm.next_out = out;
+    strm.avail_out = sizeof(out);
+    rc = Inflate(&strm, Z_NO_FLUSH);
+    if (rc != Z_DATA_ERROR) {
+        InflateEnd(&strm);
+        zt_note("InflateSync", FALSE, (STRPTR)"damage not noticed");
+        return;
+    }
+    rc = InflateSync(&strm);
+    if (rc != Z_OK) {
+        InflateEnd(&strm);
+        zt_note("InflateSync", FALSE, (STRPTR)"flush point not found");
+        return;
+    }
+    strm.next_out = out;
+    strm.avail_out = sizeof(out);
+    rc = Inflate(&strm, Z_FINISH);
+    out_len = sizeof(out) - strm.avail_out;
+    InflateEnd(&strm);
+    if (rc != Z_STREAM_END || out_len != src_len - half
+        || memcmp(out, zt_dict_src + half, out_len) != 0) {
+        zt_note("InflateSync", FALSE, (STRPTR)"second part");
         return;
     }
     zt_note("InflateSync", TRUE, NULL);
 }
 
+#ifndef ZTEST_STATIC
+/* what the InflateBack() callbacks work on */
+struct zt_ib {
+    UBYTE *in;
+    ULONG in_len;
+    UBYTE *out;
+    ULONG out_len;
+    ULONG out_cap;
+};
+
+static struct zt_ib zt_ib_data;
+static BOOL zt_ib_bad;
+
 static ULONG __SAVE_DS__ __STDARGS__
 zt_ib_in(APTR desc, UBYTE **buf)
 {
-    /* Input is preset on strm->next_in; return 0 if inflateBack calls in(). */
-    (void)desc;
-    (void)buf;
-    return 0;
+    ULONG n;
+
+    if (desc != (APTR)&zt_ib_data) {
+        zt_ib_bad = TRUE;   /* not our argument: buf is not one either */
+        return 0;
+    }
+    n = zt_ib_data.in_len < 5UL ? zt_ib_data.in_len : 5UL;
+    *buf = zt_ib_data.in;
+    zt_ib_data.in += n;
+    zt_ib_data.in_len -= n;
+    return n;
 }
 
 static LONG __SAVE_DS__ __STDARGS__
 zt_ib_out(APTR desc, UBYTE *buf, ULONG len)
 {
-    /* Accept flushes from infback; output is verified in the caller window. */
-    (void)desc;
-    (void)buf;
-    (void)len;
+    if (desc != (APTR)&zt_ib_data) {
+        zt_ib_bad = TRUE;
+        return 1;
+    }
+    if (len > zt_ib_data.out_cap - zt_ib_data.out_len) {
+        return 1;
+    }
+    memcpy(zt_ib_data.out + zt_ib_data.out_len, buf, len);
+    zt_ib_data.out_len += len;
     return 0;
 }
 
@@ -2153,13 +2636,11 @@ zt_test_inflate_back(VOID)
 {
     z_stream dstrm;
     z_stream bstrm;
-    z_stream vstrm;
     UBYTE *window;
     UBYTE raw[128];
-    UBYTE verify[64];
+    UBYTE out[64];
     ULONG src_len;
     ULONG raw_len;
-    ULONG verify_len;
     LONG rc;
 
     src_len = (ULONG)strlen((char *)zt_plain_hello);
@@ -2178,27 +2659,13 @@ zt_test_inflate_back(VOID)
     }
     DeflateEnd(&dstrm);
 
-    zt_stream_clear(&vstrm);
-    rc = InflateInit2(&vstrm, ZT_RAW_WINDOW);
-    if (rc != Z_OK) {
-        zt_note_zerr("InflateBack raw verify setup", rc);
-        return;
-    }
-    if (!zt_inflate_buffer(&vstrm, raw, raw_len, verify, sizeof(verify) - 1,
-            &verify_len) || verify_len != src_len
-        || memcmp(verify, zt_plain_hello, src_len) != 0) {
-        InflateEnd(&vstrm);
-        zt_note("InflateBack", FALSE, (STRPTR)"raw verify");
-        return;
-    }
-    InflateEnd(&vstrm);
-
     window = (UBYTE *)AllocMem(ZT_IB_WINDOW_SZ, MEMF_ANY);
     if (window == NULL) {
         zt_note("InflateBackInit", FALSE, (STRPTR)"no window mem");
         return;
     }
 
+    /* all the input at once, and the output in the window */
     zt_stream_clear(&bstrm);
     rc = InflateBackInit(&bstrm, ZT_IB_WINDOW, window);
     if (rc != Z_OK) {
@@ -2208,36 +2675,32 @@ zt_test_inflate_back(VOID)
     }
     zt_note("InflateBackInit", TRUE, NULL);
 
-    bstrm.next_in = raw;
-    bstrm.avail_in = raw_len;
-
-    rc = InflateBack(&bstrm, zt_ib_in, NULL, zt_ib_out, NULL);
-    if (rc != Z_STREAM_END) {
-        InflateBackEnd(&bstrm);
-        FreeMem(window, ZT_IB_WINDOW_SZ);
+    /* the input through zt_ib_in(), the output through zt_ib_out() */
+    zt_ib_bad = FALSE;
+    zt_ib_data.in = raw;
+    zt_ib_data.in_len = raw_len;
+    zt_ib_data.out = out;
+    zt_ib_data.out_len = 0UL;
+    zt_ib_data.out_cap = sizeof(out);
+    rc = InflateBack(&bstrm, (in_func)zt_ib_in, &zt_ib_data,
+        (out_func)zt_ib_out, &zt_ib_data);
+    if (zt_ib_bad) {
+        zt_note("InflateBack", FALSE,
+            (STRPTR)"callbacks did not get their arguments on the stack");
+    } else if (rc != Z_STREAM_END) {
         zt_note_zerr("InflateBack", rc);
-        return;
+    } else if (zt_ib_data.out_len != src_len
+        || memcmp(out, zt_plain_hello, src_len) != 0) {
+        zt_note("InflateBack", FALSE, (STRPTR)"mismatch");
+    } else {
+        zt_note("InflateBack", TRUE, NULL);
     }
-    zt_note("InflateBack", TRUE, NULL);
 
     rc = InflateBackEnd(&bstrm);
-    if (rc != Z_OK) {
-        FreeMem(window, ZT_IB_WINDOW_SZ);
-        zt_note("InflateBackEnd", FALSE, NULL);
-        return;
-    }
-    zt_note("InflateBackEnd", TRUE, NULL);
-
-    /* infback writes decompressed bytes into the caller-supplied window. */
-    if (memcmp(window, zt_plain_hello, src_len) != 0) {
-        FreeMem(window, ZT_IB_WINDOW_SZ);
-        zt_note("InflateBack roundtrip", FALSE, (STRPTR)"window mismatch");
-        return;
-    }
-    zt_note("InflateBack roundtrip", TRUE, NULL);
-
     FreeMem(window, ZT_IB_WINDOW_SZ);
+    zt_note("InflateBackEnd", (BOOL)(rc == Z_OK), NULL);
 }
+#endif
 
 static VOID
 zt_test_zlib_inflate(VOID)
@@ -2378,6 +2841,15 @@ zt_test_deflate_gzip_roundtrip(VOID)
     zt_note("Deflate/Inflate(gzip)", TRUE, NULL);
 }
 
+static VOID
+zt_close(VOID)
+{
+#ifndef ZTEST_STATIC
+    CloseLibrary(ZBase);
+    ZBase = NULL;
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2388,6 +2860,8 @@ main(int argc, char **argv)
     zt_bench_mode = FALSE;
     zt_bench_only = FALSE;
     zt_bench_iters = 3UL;
+    zt_bench_file = NULL;
+    zt_bench_failed = 0UL;
     zt_stress_mode = FALSE;
     zt_stress_only = FALSE;
     zt_stress_mult = 1UL;
@@ -2444,6 +2918,11 @@ main(int argc, char **argv)
                     i++;
                 }
             }
+        } else if (argv[i] != NULL && strcmp(argv[i], "-file") == 0) {
+            if (i + 1 < argc && argv[i + 1] != NULL) {
+                i++;
+                zt_bench_file = argv[i];
+            }
         } else if (argv[i] != NULL && strcmp(argv[i], "-seed") == 0) {
             if (i + 1 < argc && argv[i + 1] != NULL) {
                 i++;
@@ -2453,31 +2932,38 @@ main(int argc, char **argv)
     }
 
     if (!zt_bench_only && !zt_stress_only) {
+#ifdef ZTEST_STATIC
+        Printf("ZTest: static zlib.lib harness\n");
+#else
         Printf("ZTest: z.library full API harness\n");
+#endif
         Printf("ZTest: sizeof(z_stream)=%lu\n", (unsigned long)sizeof(z_stream));
         Flush(Output());
     }
 
+#ifndef ZTEST_STATIC
     if (!zt_test_open()) {
         Printf("ZTest: %lu passed, %lu failed (library missing)\n",
             zt_pass, zt_fail);
         return 20;
     }
+#endif
 
+    if (!zt_bench_only) {
+        zt_print_build("ZTest");
+    }
     if (zt_bench_mode) {
         zt_run_bench();
     }
 
     if (zt_bench_only) {
-        CloseLibrary(ZBase);
-        ZBase = NULL;
-        return 0;
+        zt_close();
+        return zt_bench_failed > 0UL ? 10 : 0;
     }
 
     if (zt_stress_only) {
         zt_run_stress();
-        CloseLibrary(ZBase);
-        ZBase = NULL;
+        zt_close();
         if (zt_stress_fail > 0) {
             return 10;
         }
@@ -2488,6 +2974,8 @@ main(int argc, char **argv)
     zt_test_zerror();
     zt_test_crc32();
     zt_test_adler32();
+    zt_test_checksum_lengths();
+    zt_test_match_lengths();
     zt_test_combine();
     zt_test_compress();
     zt_test_compress_extras();
@@ -2498,7 +2986,9 @@ main(int argc, char **argv)
     zt_test_raw_prime();
     zt_test_inflate_stream_ops();
     zt_test_inflate_sync();
+#ifndef ZTEST_STATIC
     zt_test_inflate_back();
+#endif
 
     zt_test_zlib_inflate();
     zt_test_gzip_whole();
@@ -2509,8 +2999,7 @@ main(int argc, char **argv)
         zt_run_stress();
     }
 
-    CloseLibrary(ZBase);
-    ZBase = NULL;
+    zt_close();
 
     Printf("ZTest: %lu passed, %lu failed\n", zt_pass, zt_fail);
     if (zt_stress_mode) {
@@ -2519,7 +3008,7 @@ main(int argc, char **argv)
     }
     Flush(Output());
 
-    if (zt_fail > 0 || (zt_stress_mode && zt_stress_fail > 0)) {
+    if (zt_fail > 0 || zt_bench_failed > 0UL || (zt_stress_mode && zt_stress_fail > 0)) {
         return 10;
     }
     return 0;

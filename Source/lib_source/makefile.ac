@@ -1,0 +1,214 @@
+#
+# makefile.ac - z.library built with AC, A68k and ALink (GNU make)
+#
+# The alternative to smakefile (SAS/C + smake): same sources and LVOs.
+# Everything it makes goes in obj-ac<CPU>/, so the SAS/C files stay as
+# they are.
+#
+#   AmigaOS:   make -f makefile.ac               (GNU make 3.81 or later)
+#              Needs the AC distribution on AC: (AC:C, AC:lib, AC:Include),
+#              with AC:C in the path, and the NDK headers in INCLUDE:.
+#
+#   Host:      make -f makefile.ac HOST=1
+#              Cross build with AC from github/TCC/src/ac (make mac and
+#              make dist there first) and the NDK in ToolChain/NDK;
+#              override ACDIR= and NDK=.
+#
+# Targets:
+#   all        obj-ac68020/z.library (the default)
+#   static     obj-ac68020/zlib.lib, the static core (Z_SOLO), for programs
+#              built with AC's normal stack parameters
+#   stubs      obj-ac68020/zlibstubs.lib, zlib's own function names calling
+#              z.library
+#   ztest      obj-ac68020/ZTest, from SDK/Examples
+#   install    build all three libraries and copy them to SDK/Libs and
+#              SDK/lib, with zlib.h and zconf.h to SDK/Include_H/zlib;
+#              nothing is copied outside the project
+#   clean
+#
+# The processor is set by CPU below: 68020, or 68000 for any 680x0.
+#
+# zalloc, zfree and the InflateBack() callbacks are called with their
+# parameters on the stack, as libraries/z.h declares them.  The SAS/C build
+# does the same.
+#
+
+# 68020, or 68000 for any 680x0.  Set here, never taken from ENV:.
+CPU    = 68020
+OBJDIR := obj-ac$(CPU)
+TARGET := $(OBJDIR)/z.library
+STATIC := $(OBJDIR)/zlib.lib
+STUBS  := $(OBJDIR)/zlibstubs.lib
+ZTEST  := $(OBJDIR)/ZTest
+ZTESTS := $(OBJDIR)/ZTestStatic
+
+ifeq ($(HOST),)
+# ---- AmigaOS (AmigaDOS commands) -------------------------------------
+AC     = AC
+AS      = A68k
+LD      = ALink
+ACLIB  = AC:lib/ac.lib
+ACSTART = AC:lib/c.o
+AMIGALIB = LIB:amiga.lib
+# "/" is the parent directory in AmigaDOS paths
+PARENT := /
+ROOT   := //
+SYSINC :=
+RM      = delete quiet
+COPY    = copy
+MKDIR   = makedir
+else
+# ---- host cross build --------------------------------------------------
+ACDIR  ?= ../../../TCC/src/ac/
+NDK    ?= ../../../../NDK/NDK3.2R4
+AC     ?= $(ACDIR)AC
+ACDEP  := $(AC)
+AS      = $(ACDIR)build/host-tools/A68k
+LD      = $(ACDIR)build/host-tools/alink
+ACLIB  ?= $(ACDIR)build/dist/AC/lib/ac.lib
+ACSTART ?= $(ACDIR)build/dist/AC/lib/c.o
+AMIGALIB ?= $(NDK)/lib/amiga.lib
+PARENT := ../
+ROOT   := ../../
+# AC searches its own headers and the NDK by itself only on the Amiga
+SYSINC := -I$(ACDIR)build/dist/AC/Include -I$(NDK)/Include_H
+RM      = rm -f
+COPY    = cp
+MKDIR   = mkdir -p
+endif
+
+ifeq ($(CPU),68000)
+CPUFLAG :=
+else
+CPUFLAG := -cpu=$(CPU)
+endif
+
+# -data=far: zlib's data is nearly all tables, and without a small data
+# base A4 is free for variables.
+ACFLAGS = -q -c -code=near -data=far $(CPUFLAG)
+INC     = -Izlib -I$(PARENT)include $(SYSINC)
+
+# StartUp.o must be first: LibStart (moveq #-1,d0; rts) is the entry point.
+WRAP_OBJS = $(OBJDIR)/StartUp.o $(OBJDIR)/LibInit.o $(OBJDIR)/malloc.o \
+            $(OBJDIR)/z_lvo.o
+ZLIB_OBJS = $(OBJDIR)/adler32.o $(OBJDIR)/crc32.o $(OBJDIR)/compress.o \
+            $(OBJDIR)/uncompr.o $(OBJDIR)/deflate.o $(OBJDIR)/inflate.o \
+            $(OBJDIR)/infback.o $(OBJDIR)/inftrees.o $(OBJDIR)/inffast.o \
+            $(OBJDIR)/trees.o $(OBJDIR)/zutil.o
+STATIC_OBJS = $(OBJDIR)/adler32_s.o $(OBJDIR)/crc32_s.o \
+              $(OBJDIR)/deflate_s.o $(OBJDIR)/inflate_s.o \
+              $(OBJDIR)/inftrees_s.o $(OBJDIR)/inffast_s.o \
+              $(OBJDIR)/trees_s.o $(OBJDIR)/zutil_s.o
+STUB_OBJS = $(OBJDIR)/autoinit_z_base.o $(OBJDIR)/z_stubs.o
+ZTEST_OBJS = $(OBJDIR)/ZTest.o $(OBJDIR)/libbases.o
+ZTESTS_OBJS = $(OBJDIR)/ZTestStatic.o $(OBJDIR)/zt_static.o
+
+ZLIB_H = zlib/zlib.h zlib/zconf.h zlib/zutil.h zlib/deflate.h \
+         zlib/inflate.h zlib/inffast.h zlib/inftrees.h zlib/trees.h
+WRAP_H = private/z_build.h private/zbase.h compiler.h z_funcs.h
+
+WITHFILE = $(OBJDIR)/z.with
+
+.PHONY: all static stubs ztest ztest-static install clean
+
+all: $(TARGET)
+
+static: $(STATIC)
+
+stubs: $(STUBS)
+
+# the test program twice: calling z.library, and linked with zlib.lib
+ztest: $(ZTEST)
+
+ztest-static: $(ZTESTS)
+
+$(OBJDIR):
+	$(MKDIR) $(OBJDIR)
+
+$(WRAP_OBJS) $(ZLIB_OBJS) $(STATIC_OBJS) $(STUB_OBJS) $(ZTEST_OBJS) $(ZTESTS_OBJS): | $(OBJDIR)
+
+# Objects rebuild when this makefile (flags) or, on the host, AC changes;
+# after updating AC on the Amiga run "make -f makefile.ac clean" first.
+$(WRAP_OBJS): $(OBJDIR)/%.o: %.c $(WRAP_H) $(ZLIB_H) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) -DAMIGA $(INC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+# Z_TESTW=0: crc32.c's byte loop.  Its "braided" one keeps more variables than
+# a 68k has registers: it takes twice as long and adds 11K of tables.
+$(ZLIB_OBJS): $(OBJDIR)/%.o: zlib/%.c $(ZLIB_H) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) -DAMIGA -DZ_TESTW=0 $(INC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(STATIC_OBJS): $(OBJDIR)/%_s.o: zlib/%.c $(ZLIB_H) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) -DAMIGA -DZ_SOLO $(INC) -o $(OBJDIR)/$*_s.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*_s.s
+
+$(STUB_OBJS): $(OBJDIR)/%.o: static/%.c static/z_stub_open.h $(ZLIB_H) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(INC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(ZTEST_OBJS): $(OBJDIR)/%.o: $(ROOT)SDK/Examples/%.c makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) -I$(ROOT)SDK/Include_H $(SYSINC) -o $(OBJDIR)/$*.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/$*.s
+
+$(OBJDIR)/ZTestStatic.o: $(ROOT)SDK/Examples/ZTest.c makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) -DZTEST_STATIC -I$(ROOT)SDK/Include_H $(SYSINC) -o $(OBJDIR)/ZTestStatic.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/ZTestStatic.s
+
+$(OBJDIR)/zt_static.o: $(ROOT)SDK/Examples/zt_static.c $(ZLIB_H) makefile.ac $(ACDEP)
+	$(AC) $(ACFLAGS) $(INC) -o $(OBJDIR)/zt_static.s $<
+	$(AS) -q0 -o$@ $(OBJDIR)/zt_static.s
+
+define nl
+
+
+endef
+
+# ALink reads its arguments from a WITH file, one per line.  The quotes
+# round TO matter: AmigaDOS Echo has a TO keyword of its own.  Only what is
+# missing comes from ac.lib: malloc.c supplies malloc() and free().
+$(TARGET): $(WRAP_OBJS) $(ZLIB_OBJS)
+	echo FROM >$(WITHFILE)
+	$(foreach o,$(WRAP_OBJS) $(ZLIB_OBJS),echo $(o) >>$(WITHFILE)$(nl))
+	echo LIBRARY >>$(WITHFILE)
+	echo $(ACLIB) >>$(WITHFILE)
+	echo $(AMIGALIB) >>$(WITHFILE)
+	echo "TO $@" >>$(WITHFILE)
+	echo NODEBUG >>$(WITHFILE)
+	echo SMALLCODE >>$(WITHFILE)
+	$(LD) WITH $(WITHFILE)
+
+# A hunk library is its object files joined together.
+$(STATIC): $(STATIC_OBJS)
+ifeq ($(HOST),)
+	join $(STATIC_OBJS) as $@
+else
+	cat $(STATIC_OBJS) >$@
+endif
+
+$(STUBS): $(STUB_OBJS)
+ifeq ($(HOST),)
+	join $(STUB_OBJS) as $@
+else
+	cat $(STUB_OBJS) >$@
+endif
+
+$(ZTEST): $(ZTEST_OBJS)
+	$(LD) FROM $(ACSTART) $(ZTEST_OBJS) LIBRARY $(ACLIB) $(AMIGALIB) TO $@ NODEBUG
+
+$(ZTESTS): $(ZTESTS_OBJS) $(OBJDIR)/libbases.o $(STATIC)
+	$(LD) FROM $(ACSTART) $(ZTESTS_OBJS) $(OBJDIR)/libbases.o LIBRARY $(STATIC) $(ACLIB) $(AMIGALIB) TO $@ NODEBUG
+
+install: $(TARGET) $(STATIC) $(STUBS)
+	$(COPY) $(TARGET) $(ROOT)SDK/Libs/z.library
+	$(COPY) $(STATIC) $(ROOT)SDK/lib/zlib.lib
+	$(COPY) $(STUBS) $(ROOT)SDK/lib/zlibstubs.lib
+	$(COPY) zlib/zlib.h $(ROOT)SDK/Include_H/zlib/zlib.h
+	$(COPY) zlib/zconf.h $(ROOT)SDK/Include_H/zlib/zconf.h
+
+clean:
+ifeq ($(HOST),)
+	-$(RM) $(OBJDIR) all
+else
+	-$(RM) -r $(OBJDIR)
+endif

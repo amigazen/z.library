@@ -82,8 +82,8 @@ extern "C" {
   even in the case of corrupted input.
 */
 
-typedef voidpf (*alloc_func)(voidpf opaque, uInt items, uInt size);
-typedef void   (*free_func)(voidpf opaque, voidpf address);
+typedef voidpf (ZEXPORT *alloc_func)(voidpf opaque, uInt items, uInt size);
+typedef void   (ZEXPORT *free_func)(voidpf opaque, voidpf address);
 
 struct internal_state;
 
@@ -1135,9 +1135,9 @@ ZEXTERN int ZEXPORT inflateBackInit(z_streamp strm, int windowBits,
    the version of the header file.
 */
 
-typedef unsigned (*in_func)(void FAR *,
+typedef unsigned (ZEXPORT *in_func)(void FAR *,
                             z_const unsigned char FAR * FAR *);
-typedef int (*out_func)(void FAR *, unsigned char FAR *, unsigned);
+typedef int (ZEXPORT *out_func)(void FAR *, unsigned char FAR *, unsigned);
 
 ZEXTERN int ZEXPORT inflateBack(z_streamp strm,
                                 in_func in, void FAR *in_desc,

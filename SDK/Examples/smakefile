@@ -1,7 +1,13 @@
 #
-# SDK/Examples/smakefile - build ZTest (z.library smoke harness)
+# SDK/Examples/smakefile - build the zlib smoke harness, twice:
 #
-# Prerequisite: smake install + smake headers in Source/lib_source
+#   smake ZTest        calls z.library
+#   smake ZTestStatic  is linked with zlib.lib
+#   smake              both
+#
+# Prerequisite, in Source/lib_source: smake headers for ZTest, smake static
+# for ZTestStatic.  ZTest tests the z.library in LIBS:, so copy the one to
+# test there first.
 #
 
 CC      = sc
@@ -9,8 +15,10 @@ LD      = slink
 RM      = delete force quiet
 
 TARGET  = ZTest
+STATIC  = ZTestStatic
+ZLIBDIR = //Source/lib_source
 
-all: $(TARGET)
+all: $(TARGET) $(STATIC)
 
 rebuild: clean all
 
@@ -20,6 +28,15 @@ $(TARGET): ZTest.o libbases.o smakefile.wth
 ZTest.o: ZTest.c
 	$(CC) ZTest.c OBJNAME=ZTest.o
 
+$(STATIC): ZTestStatic.o zt_static.o libbases.o static.wth $(ZLIBDIR)/zlib.lib
+	$(LD) WITH static.wth
+
+ZTestStatic.o: ZTest.c
+	$(CC) DEF=ZTEST_STATIC ZTest.c OBJNAME=ZTestStatic.o
+
+zt_static.o: zt_static.c
+	$(CC) IDIR=$(ZLIBDIR)/zlib zt_static.c OBJNAME=zt_static.o
+
 libbases.o: libbases.c
 	$(CC) libbases.c OBJNAME=libbases.o
 
@@ -28,3 +45,7 @@ clean:
 	-$(RM) libbases.o
 	-$(RM) $(TARGET)
 	-$(RM) $(TARGET).info
+	-$(RM) ZTestStatic.o
+	-$(RM) zt_static.o
+	-$(RM) $(STATIC)
+	-$(RM) $(STATIC).info

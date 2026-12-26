@@ -1,0 +1,5 @@
+FROM     sc:lib/c.o ZTestStatic.o zt_static.o libbases.o
+LIB      //Source/lib_source/zlib.lib LIB:sc.lib LIB:amiga.lib
+SC SD ND
+NODEBUG
+TO       ZTestStatic
